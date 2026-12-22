@@ -3,7 +3,7 @@
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const $$ = (sel, el = document) => Array.from(el.querySelectorAll(sel));
-/* 「推荐」两个字一律醒目（10-19 用户定）：拆出来包一层，颜色按底色在 style.css .kw-rec 里换 */
+/* 「推荐」两个字一律醒目：拆出来包一层，颜色按底色在 style.css .kw-rec 里换 */
 // 节标题本身是红色时，「推荐」改琥珀色才看得出
 function isRed(c) {
   const m = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(c || '').trim());
@@ -36,9 +36,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const pad = n => String(n || 0).padStart(2, '0');
 const hover = matchMedia('(hover: hover)').matches;
 
-if (/^#k=/.test(location.hash)) history.replaceState(null, '', location.pathname + location.search);
+if (/^#[kt]=/.test(location.hash)) history.replaceState(null, '', location.pathname + location.search);
 
-const S = { ver: 0, skew: 0, loaded: false, projects: [], cards: [], byId: new Map(), cur: {}, multi: new Map(), activeQ: 0, last: null, wide: new Set(), docCur: new Map() };
+const S = { ver: null, skew: 0, loaded: false, synced: false, projects: [], cards: [], srv: new Map(), byId: new Map(), hide: new Set(), lock: new Map(), pick: new Map(), cur: {}, multi: new Map(), activeQ: 0, last: null, wide: new Set(), docCur: new Map() };
 const proj = slug => S.projects.find(p => p.slug === slug);
 const pname = slug => proj(slug)?.name || slug;
 
@@ -60,47 +60,8 @@ function ago(ts) {
   return `${t.getMonth() + 1} 月 ${t.getDate()} 日`;
 }
 
-/* ---------- 接口与实时 ---------- */
-async function api(path, opts = {}) {
-  const init = { credentials: 'same-origin', ...opts };
-  if (opts.body && typeof opts.body !== 'string') { init.body = JSON.stringify(opts.body); init.headers = { 'Content-Type': 'application/json' }; }
-  const r = await fetch(path, init);
-  if (r.status === 401) { location.reload(); throw new Error('未登录'); }
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || ('出错了（' + r.status + '）'));
-  return j;
-}
-async function loadState() {
-  const j = await api('/api/state');
-  S.ver = j.ver; S.skew = Date.now() / 1000 - j.now;
-  S.projects = j.projects; S.cards = j.cards; S.byId = new Map(j.cards.map(c => [c.id, c]));
-  S.intake = !!j.intake; $('#ph-link').hidden = !S.intake;
-  S.voice = !!j.voice; S.searchAI = !!j.search_ai; S.chatWait = j.chat_wait || 900;
-  const fresh = S.seen ? j.cards.filter(c => c.status === 'pending' && !S.seen.has(c.id)) : [];
-  S.seen = new Set(j.cards.filter(c => c.status === 'pending').map(c => c.id));
-  if (fresh.length) startFlash();
-  S.loaded = true;
-  if (zoomHold()) ZOOM.pending = true; else render();
-}
-function setConn(s) { const el = $('#conn'); el.className = 'conn ' + s; }
-async function pollLoop() {
-  let fails = 0;
-  for (;;) {
-    try {
-      const j = await api('/api/poll?since=' + S.ver + '&timeout=25');
-      fails = 0; setConn('live');
-      if (j.ver !== S.ver) await loadState();
-    } catch {
-      fails++; setConn(fails > 3 ? 'down' : 'retry');
-      await sleep(Math.min(1000 * 2 ** fails, 15000));
-      if (fails > 1) loadState().catch(() => {});
-    }
-  }
-}
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { stopFlash(); loadState().catch(() => {}); } });
-/* 手机锁屏 / 切后台回来：iOS 可能不发 visibilitychange（页面从缓存恢复），长轮询也可能挂在死连接上，再补两道 */
-window.addEventListener('pageshow', e => { if (e.persisted) loadState().catch(() => {}); });
-window.addEventListener('online', () => loadState().catch(() => {}));
+/* 「3 分钟前」这种字自己往前走，不用等重画 */
+setInterval(() => $$('[data-ago]').forEach(e => { const t = ago(+e.dataset.ago); if (e.textContent !== t) e.textContent = t; }), 20000);
 
 let baseTitle = 'decide', flashTimer = null;
 function startFlash(text = '● 新卡片') {
@@ -109,22 +70,6 @@ function startFlash(text = '● 新卡片') {
   flashTimer = setInterval(() => { on = !on; document.title = on ? text : baseTitle; }, 1000);
 }
 function stopFlash() { if (flashTimer) { clearInterval(flashTimer); flashTimer = null; document.title = baseTitle; } }
-
-/* 页面开着期间部署了新版本：自动刷新到新版（正在写意见时不刷，写完再刷） */
-const BUILD = (document.currentScript?.src.match(/[?&]v=(\d+)/) || [])[1] || '';
-let staleSince = 0;
-async function checkBuild() {
-  if (!BUILD) return;
-  try {
-    const html = await (await fetch('/', { cache: 'no-store', credentials: 'same-origin' })).text();
-    const v = (html.match(/app\.js\?v=(\d+)/) || [])[1];
-    if (!v || v === BUILD) return;
-    if (S.note || phDirty() || $('#lb').open) { staleSince = staleSince || Date.now(); return; }
-    location.reload();
-  } catch {}
-}
-setInterval(checkBuild, 60000);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) checkBuild(); });
 
 /* ---------- 路由 ---------- */
 function parseRoute() {
@@ -135,6 +80,9 @@ function parseRoute() {
   const d = p.match(/^\/done\/([a-z0-9]{4,16})$/);
   if (d) return { type: 'review', id: d[1] };
   if (p === '/paihuo') return { type: 'paihuo' };
+  if (p === '/devices') return { type: 'devices' };
+  const b = p.match(/^\/batch\/([a-z0-9]{4,16})$/);
+  if (b) return { type: 'batch', id: b[1] };
   const m = p.match(/^\/p\/([a-z0-9-]+)$/);
   return { type: 'focus', slug: m ? m[1] : null };
 }
@@ -158,22 +106,26 @@ function render() {
   const main = $('#main');
   if (!S.loaded) return;
   const key = r.type + ':' + (r.slug || r.id || (r.slugs || []).join(','));
-  if (main.dataset.view !== key) { main.replaceChildren(); main.dataset.view = key; main._ui = null; main._q = null; main._done = null; }
+  if (main.dataset.view !== key) { main.replaceChildren(); main.dataset.view = key; main._ui = null; main._q = null; main._done = null; main._dev = null; }
   if (r.type === 'focus') {
     const k = 'f:' + (r.slug || '');
     if (!main._ctx || main._ctx.key !== k) main._ctx = { slug: r.slug, key: k };
     renderFocus(main, main._ctx, {});
   }
   else if (r.type === 'grid') renderGrid(main, r.slugs);
-  else if (r.type === 'paihuo') return renderPaihuo(main);
+  else if (r.type === 'paihuo') renderPaihuo(main);
   else if (r.type === 'review') renderReview(main, r.id);
+  else if (r.type === 'batch') renderBatch(main, r.id);
+  else if (r.type === 'devices') renderDevices(main);
   else renderDone(main);
   const n = r.type === 'focus' ? queue(r.slug).length : r.type === 'grid' ? r.slugs.reduce((s, x) => s + queue(x).length, 0) : queue(null).length;
   baseTitle = (n ? `(${n}) ` : '') + (r.type === 'focus' && r.slug ? pname(r.slug) + ' · ' : '') + 'decide';
   if (!flashTimer) document.title = baseTitle;
+  const all = queue(null).length;
+  if (all !== S.badge) { S.badge = all; try { (all ? navigator.setAppBadge?.(all) : navigator.clearAppBadge?.())?.catch?.(() => {}); } catch {} }  // 装成 app 的，图标上标还剩几张
 }
 
-/* 顶栏（10-21 用户定）：只留有待定的项目（加上正在看的那个），每个项目一块色块，颜色互不重复；不用紫色、绿色。「全部」有待定时是红块 */
+/* 顶栏：只留有待定的项目（加上正在看的那个），每个项目一块色块，颜色互不重复；不用紫色、绿色。「全部」有待定时是红块 */
 const TAB_COLORS = [['#2563eb', '#fff'], ['#f2b705', '#1d1d1b'], ['#1e3a8a', '#fff'], ['#ea580c', '#fff'], ['#0ea5e9', '#fff'], ['#a16207', '#fff'], ['#475569', '#fff']];
 const TAB_RED = ['#d33f2a', '#fff'];
 function hashStr(t) { let x = 7; for (const ch of t) x = (x * 31 + ch.charCodeAt(0)) >>> 0; return x; }
@@ -202,6 +154,12 @@ function renderBar(r) {
   $('#tabs').replaceChildren(...kids(
     tab('/', '全部', total, r.type === 'focus' && !r.slug, TAB_RED),
     ps.map(p => tab('/p/' + p.slug, p.name, queue(p.slug).length, cur === p.slug, pcol(p.slug)))));
+  const tb = $('#tabs'), on = $('.tab.on', tb);
+  if (on) {  // 正在看的项目整个露出来，左右各留一截看得出还能滑
+    const x = on.getBoundingClientRect().left - tb.getBoundingClientRect().left + tb.scrollLeft;
+    if (x < tb.scrollLeft + 34 || x + on.offsetWidth > tb.scrollLeft + tb.clientWidth - 34) tb.scrollLeft = x - 46;
+  }
+  tb.classList.toggle('ov', tb.scrollWidth > tb.clientWidth + 2);
   const band = r.type !== 'focus' ? '' : r.slug ? (queue(r.slug).length ? pcol(r.slug)[0] : '') : total ? TAB_RED[0] : '';
   $('.bar')?.style.setProperty('--band', band || 'transparent');
   const left = r.type === 'focus' ? queue(r.slug).length : 0;
@@ -221,6 +179,13 @@ function curCard(ctx) {
   ctx.idx = q.findIndex(c => c.id === id);
   return { q, c: id ? S.byId.get(id) : null };
 }
+/* 换掉一屏的内容，但正在写字的输入框不离开页面：一摘下来光标就没了，拼到一半的拼音也断 */
+function swapKids(root, stay, els) {
+  if (!stay || stay.parentNode !== root) return root.replaceChildren(...els);
+  [...root.children].forEach(e => { if (e !== stay) e.remove(); });
+  let after = false;
+  for (const e of els) { if (e === stay) after = true; else if (after) root.append(e); else root.insertBefore(e, stay); }
+}
 function renderFocus(host, ctx, o) {
   let ui = host._ui;
   if (!ui) { ui = host._ui = { root: h('section', { class: 'focus' }), id: undefined, rev: null }; host.append(ui.root); }
@@ -232,19 +197,29 @@ function renderFocus(host, ctx, o) {
   if (ui.id !== c.id || ui.rev !== c.rev) {
     ui.root.classList.toggle('textq', tileMode(c));
     ui.root.classList.toggle('docq', docOpts(c).length > 0);
-    // 手机上带图 / 视频的卡：题目和选项按钮一起钉在底部，图在上面；不然题目排在图下面、被底栏盖住（525）
+    // 手机上带图 / 视频的卡：题目和选项按钮一起钉在底部，图在上面；不然题目排在图下面、被底栏盖住
     ui.root.classList.toggle('sheet', !o.compact && !tileMode(c));
-    ui.root.replaceChildren(...kids(stageEl(c, ctx, o), infoEl(c, ctx, o), factsEl(c, o), o.compact ? null : railEl(q, ctx)));
+    const say = !o.review && hasSay(c) ? (ui.id === c.id && $(':scope > .say', ui.root)) || sayEl(c, ctx) : null;
+    swapKids(ui.root, say, kids(stageEl(c, ctx, o), infoEl(c, ctx, o), say, factsEl(c, o), o.compact ? null : railEl(q, ctx)));
+    if (say) paintSay(say, c, ctx);
+    // 换了一张：短暂不接点选。连点两下的第二下、按数字按快了，会落在刚换上来、还没看过的那张上（授权卡点错就是真执行了）
+    if (ui.id !== c.id && ui.id !== undefined) {
+      const now = performance.now(); S.lock.forEach((t, id) => { if (t < now) S.lock.delete(id); });
+      S.lock.set(c.id, now + (isPerm(c) ? 800 : 300));
+    }
+    ui.root.classList.toggle('hold', isPerm(c) && ui.id !== c.id);
     ui.id = c.id; ui.rev = c.rev;
-    if (!o.compact) watchSheet(ui.root);
+    if (!o.compact) { watchSheet(ui.root); watchTiles(ui.root); }
     if (!o.compact && tileMode(c) && figIdx(c).length) guardFigs(host, ctx, o, c);
   } else if (!o.compact) {
     const old = $('.rail', ui.root), nr = railEl(q, ctx);
     old ? old.replaceWith(nr) : ui.root.append(nr);
+    const k0 = $('.tt .kin', ui.root), k1 = o.review ? null : kinEl(c);  // 同类的又来了几张、或别处定掉了几张：入口上的数跟着变
+    if (k0 && k1) k0.replaceWith(k1); else if (k0) k0.remove(); else if (k1) $('.tt h1', ui.root)?.after(k1);
   }
 }
 /* 运行时兜底：文字题排法下量一次整题的图，任何一张短边被压到看不清就整张卡换回大图 + 底部按钮。
-   以后再冒出没见过的卡型（选项多、说明长、图多），也不会把要看的东西挤没（611） */
+   以后再冒出没见过的卡型（选项多、说明长、图多），也不会把要看的东西挤没 */
 function guardFigs(host, ctx, o, c) {
   const check = () => {
     const ui = host._ui;
@@ -288,7 +263,7 @@ function gridFit(el, media, opt) {
     el.style.setProperty('--rows', Math.ceil(media.length / cols));
     el.classList.add('multi');
   };
-  new ResizeObserver(fit).observe(el);
+  new ResizeObserver(() => requestAnimationFrame(fit)).observe(el);
   queueMicrotask(fit); // 后台标签页里 ResizeObserver 可能不触发，挂上 DOM 后先算一次
 }
 function isBroken(label) { return /崩|错|废|旧版|上一版/.test(label || ''); }
@@ -310,7 +285,8 @@ function tileMode(c) {
   if (S.wide.has(c.id) && opts.every(x => x.media == null)) return false;
   if (mixed(c)) return true;
   // 选项带说明不再把要比的视频 / 照片挤成细条（611 在 1280×690 上六条视频只剩 17 px 高）
-  return opts.length >= 2 && opts.every(x => x.media == null) && (!figIdx(c).length || Boolean(c.plan) || (opts.some(x => x.desc) && !subjectFigs(c)));
+  // 没图的卡一个选项也画成卡片（以前只剩一个选项时，整屏空白加一句「这张没有图」）
+  return opts.length >= (figIdx(c).length ? 2 : 1) && opts.every(x => x.media == null) && (!figIdx(c).length || Boolean(c.plan) || (opts.some(x => x.desc) && !subjectFigs(c)));
 }
 /* 每个普通选项都能「选它 + 写哪里要改」；通过 / 返修这类本身带意见框的、多选卡不加 */
 const canRevise = (c, x) => !isPerm(c) && !c.multi && c.status === 'pending' && x.style !== 'bad' && x.style !== 'good';
@@ -324,25 +300,28 @@ function rvGroup(c, x, ctx, rv) {
   if (!rv && !mic) return null;
   return h('div', { class: 'rvg' }, rv ? reviseBtn(c, x, ctx) : null, mic);
 }
+const four = () => innerWidth >= 1100 ? 4 : 2;
 function tilesEl(c, ctx) {
   const opts = c.options || [], sel = S.multi.get(c.id) || new Set();
   const noting = S.note && S.note.id === c.id ? S.note.oid : null;
   const mine = mineOf(c);
   // 带图的选项排一行（最多 3 列），没图的（如「要改」）单独占一整行、排在下面，不和图卡抢格子
-  const pics = hasPics(c), pn = Math.min(3, opts.filter(x => optPic(c, x) || x.gen).length) || 1;
+  // 四张带图的选项排一行，不排成三加一（5324：第四张掉到屏幕外，上面的对比图也被挤没了）
+  const pics = hasPics(c), np = opts.filter(x => optPic(c, x) || x.gen).length, pn = np === 4 ? four() : Math.min(3, np) || 1;
   // 纯文字题：「要改」这类兜底项压成底下一条，正经选项按条数排满，不留空格子（401：4 句 + 要改 曾排成 3+2）
   const slim = x => !pics && x.style === 'bad' && opts.length >= 3;
   const main = opts.filter(x => !slim(x)), m = main.length;
   const long = main.reduce((a, x) => a + (x.label || '').length, 0) / Math.max(1, m) > 14;
-  const cols = m <= 3 ? m : m === 4 ? (long ? 2 : 4) : m <= 6 ? 3 : 4;
-  return h('div', { class: 'tiles', style: `--n:${cols};--pn:${pn}`, role: 'group', 'aria-label': '选项' }, opts.map((x, i) => {
-    const rv = canRevise(c, x), g = rvGroup(c, x, ctx, rv);
+  const cols = m <= 3 ? m : m === 4 ? (long ? 2 : 4) : m <= 6 ? 3 : (m === 9 || m === 10) && !long ? 5 : 4;
+  return h('div', { class: 'tiles', 'data-np': np, style: `--n:${cols};--pn:${pn}`, role: 'group', 'aria-label': '选项' }, opts.map((x, i) => {
+    const rv = !hasSay(c) && canRevise(c, x), g = hasSay(c) ? null : rvGroup(c, x, ctx, rv), pk = S.pick.get(c.id) === x.id;
     return h('div', { class: 'tilew' + (g ? ' has-rv' : '') + (g && g.querySelector('.mic') ? ' has-mic' : '') + (pics && !(optPic(c, x) || x.gen) ? ' nopic' : '') + (slim(x) ? ' slim' : '') },
-      h('button', { class: 'tile' + (x.style === 'good' ? ' go' : x.style === 'bad' ? ' no' : '') + (x.rec ? ' rec' : '') + (sel.has(x.id) || noting === x.id || mine.ids.has(x.id) ? ' sel' : ''),
+      h('button', { class: 'tile' + (x.style === 'good' ? ' go' : x.style === 'bad' ? ' no' : '') + (x.rec ? ' rec' : '') + (sel.has(x.id) || noting === x.id || pk || mine.ids.has(x.id) ? ' sel' : ''),
         type: 'button', 'data-oid': x.id, title: i < 9 ? '按 ' + (i + 1) + (rv ? '；Shift + ' + (i + 1) + ' 选它并写意见' : '') : '', onclick: () => choose(c, x.id, ctx) },
         optPic(c, x) || x.gen ? picEl(c, x, ctx) : null,
-        h('span', { class: 'tile-k' }, c.multi ? h('span', { class: 'tile-ck', 'aria-hidden': 'true' }) : null, i < 9 ? String(i + 1) : '', mine.ids.has(x.id) ? h('span', { class: 'mine' }, mine.tag) : null),
-        x.rec ? h('span', { class: 'tile-tag' }, '推荐') : null,
+        h('span', { class: 'tile-k' }, c.multi ? h('span', { class: 'tile-ck', 'aria-hidden': 'true' }) : null, keyNo(i), mine.ids.has(x.id) ? h('span', { class: 'mine' }, mine.tag) : null,
+          pk && x.style !== 'bad' && typed(c) ? h('span', { class: 'tile-2' }, '再点一次，连话一起交') : null),
+        x.rec && !pk ? h('span', { class: 'tile-tag' }, '推荐') : null,
         h('span', { class: 'tile-t' }, hl(x.label)),
         x.desc ? h('span', { class: 'tile-d' }, hl(x.desc)) : null),
       g);
@@ -353,10 +332,10 @@ function multiBar(c, ctx) {
   const sel = S.multi.get(c.id) || new Set(), n = sel.size;
   return h('div', { class: 'mbar' },
     h('span', { class: 'mh' }, n ? `已选 ${n} 项` : '可多选：点卡片或按数字勾选', h('small', null, n ? '　回车确定' : '')),
-    h('button', { class: 'tx', type: 'button', disabled: !n, onclick: () => multiNote(c, ctx) }, '确定并写意见'),
+    hasSay(c) ? null : h('button', { class: 'tx', type: 'button', disabled: !n, onclick: () => multiNote(c, ctx) }, '确定并写意见'),
     h('button', { class: 'b go', type: 'button', disabled: !n, onclick: () => submit(c, [...sel], ctx) }, n ? `确定（${n} 项）` : '确定'));
 }
-/* 选项配图：后台千问出图，出来之前画占位 */
+/* 选项配图：后台出图，出来之前画占位 */
 function optPic(c, x) { return x.pic || (x.media != null ? (c.media || [])[x.media] : null); }
 function picEl(c, x, ctx) {
   const p = optPic(c, x);
@@ -394,9 +373,24 @@ function stageEl(c, ctx, o) {
   const q = h('div', { class: 'qstage' + (has ? ' has-fig' : '') + (side ? ' side' : '') + (hasPics(c) ? ' pics' : '') + (c.plan ? ' planq' : '') }, fig, lkHero(c, o), tilesEl(c, ctx));
   // 方案没有固定宽高比（ars 为空）：求解器取放得下全部选项的最窄右栏，剩下的都给方案文字
   // 方案 + 视频 / 照片：媒体只拿到方案旁边那一栏，按那一栏的宽度算它能画多大（九个长选项把右栏撑宽时，照片会被挤到几十 px）
+  if (!has && !hasPics(c)) roomFit(q);
   if (side) sideFit(q, c.plan && !figIdx(c).length ? [] : figIdx(c).map(i => { const m = c.media[i]; return m.w && m.h ? m.w / m.h : 16 / 9; }),
     c.plan ? mixF(c) : 0);
   return q;
+}
+/* 纯文字题：地方够就把字放大（副屏隔着一米看，原来三个选项缩在中间一小条、四周全空）。从大到小试，选第一个放得下的 */
+function roomFit(q) {
+  const fit = () => {
+    if (!q.isConnected || !q.clientHeight || innerWidth <= 760) return q.classList.remove('xl', 'lg', 'tight');
+    const t = q.querySelector('.tiles'); if (!t) return;
+    for (const k of ['xl', 'lg', '', 'tight']) {
+      q.classList.remove('xl', 'lg', 'tight'); if (k) q.classList.add(k);
+      if (q.scrollHeight <= q.clientHeight + 1 && t.getBoundingClientRect().height <= q.clientHeight * .82) break;
+    }
+  };
+  let w = 0, hh = 0;
+  new ResizeObserver(() => { if (q.clientWidth === w && q.clientHeight === hh) return; w = q.clientWidth; hh = q.clientHeight; requestAnimationFrame(fit); }).observe(q);
+  queueMicrotask(fit);
 }
 /* ---------- 稿件阅读器：剧本 / 文案稿做成图当选项，一张张点开放大才看得清，太不方便 ----------
    选项带全文（doc）的卡：一稿一屏、网页大字排，顶上一排稿名切换，← → 或左右滑换一稿，每稿底下直接选 / 勾选；
@@ -511,7 +505,7 @@ function gridArea(ars, W, H, gap, cap) {
   }
   return best;
 }
-/* 按示意图和选项图的真实宽高比精算排法（10-18 用户：画面浪费太多，要按图的比例动态算）：
+/* 按示意图和选项图的真实宽高比精算排法：
    右栏宽度 × 选项列数 × 选项图上限高度逐个试，再试「选项放下面」，
    挑「示意图实际画出的面积 + 选项图实际画出的面积」最大、且选项全放得下的那一种。 */
 function sideFit(q, ars, mix) {
@@ -545,11 +539,12 @@ function sideFit(q, ars, mix) {
   };
   const fit = () => {
     if (!q.isConnected || !q.clientHeight) return;
-    if (!wideQ.matches) { apply({ side: false }); q.classList.remove('below'); return; }  // 手机照旧上下排
+    if (!wideQ.matches) { apply({ side: false }); q.classList.remove('below', 'spill'); return; }  // 手机照旧上下排
     const W = q.clientWidth, H = q.clientHeight, GAP = 22, CAP = 30;
+    if (tilesOf().dataset.np === '4') tilesOf().style.setProperty('--pn', four());  // 窗口拉宽拉窄，四张图的列数跟着变
     const pn = Number(getComputedStyle(tilesOf()).getPropertyValue('--pn')) || 1;
     const tcs = pics ? [...new Set([pn, Math.min(2, pn), 1])] : [1, 2];
-    const pms = pics ? [56, 46, 38, 31, 25, 20, 16] : [0];
+    const pms = pics ? [56, 46, 38, 31, 25, 20, 16, 14.6] : [0];
     const PICMIN = Math.max(130, H * 0.2);
     let best = null, loose = null, scroll = null;
     const consider = (o, figW, figH) => {
@@ -581,31 +576,56 @@ function sideFit(q, ars, mix) {
       const o = { side: false, pm };
       apply(o);
       const T = tilesOf().getBoundingClientRect().height;
-      if (H - T - 18 > H * 0.3) consider(o, W, H - T - 18);
+      if (H - T - 18 > H * 0.3 || (pics && H - T - 18 > 102)) consider(o, W, H - T - 18);
     }
     apply(best || loose || scroll || { side: false });
+    q.classList.toggle('spill', !(best || loose || scroll));  // 怎么排都放不下：示意图留够看得清的高度，整块上下滚，别把选项切掉
     stackMix();
   };
   let w = 0, hh = 0;
-  new ResizeObserver(() => { if (q.clientWidth === w && q.clientHeight === hh) return; w = q.clientWidth; hh = q.clientHeight; fit(); }).observe(q);
+  new ResizeObserver(() => { if (q.clientWidth === w && q.clientHeight === hh) return; w = q.clientWidth; hh = q.clientHeight; requestAnimationFrame(fit); }).observe(q);
   queueMicrotask(fit);
   for (const img of q.querySelectorAll('.tile-pic img')) img.addEventListener('load', () => { w = 0; fit(); }, { once: true });
 }
 /* 完整命令 / 改动摘要 / 计划全文：等宽显示，长的先折叠 */
-/* 字多的方案图拆出来的方案：网页原生文字排（字号清楚），每节配一张千问示意图；原图在「看原图」里 */
+/* 字多的方案图拆出来的方案：网页原生文字排（字号清楚），每节配一张示意图；原图在「看原图」里 */
 function planEl(c, ctx) {
   const p = c.plan, src = (c.media || []).findIndex(m => m.role === 'src');
   const pic = x => x.pic ? h('div', { class: 'plan-pic' }, h('img', { src: x.pic.thumb || x.pic.src, alt: '', loading: 'lazy' }))
     : x.gen ? h('div', { class: 'plan-pic wait' }, '配图生成中…') : null;
-  return h('div', { class: 'plan' },
-    p.title || p.sub || src >= 0 ? h('div', { class: 'plan-h' },
-      h('div', null, p.title ? h('h2', null, hl(p.title)) : null, p.sub ? h('p', null, hl(p.sub)) : null),
+  // 一节是一条条「加粗条目名 + 一两行说明」时：
+  // 条目排成块，宽屏自动分栏、不拆散；条目上面的小组名（「图像生成（4 讲）」）单独一行，每组各自分栏
+  const body = x => {
+    const b = new Set(x.b || []), g = new Set(x.g || []);
+    if (!b.size) return x.lines.map(y => h('p', null, hl(y)));
+    const out = [];
+    let its = null, it = null;
+    x.lines.forEach((y, i) => {
+      if (g.has(i)) { out.push(h('h4', { class: 'plan-gh' }, hl(y))); its = it = null; return; }
+      if (b.has(i)) {
+        if (!its) out.push(its = h('div', { class: 'plan-its' }));
+        its.append(it = h('div', { class: 'plan-it' }, h('p', { class: 'it-t' }, hl(y))));
+        return;
+      }
+      if (it) it.append(h('p', { class: 'it-d' }, hl(y)));
+      else { out.push(h('p', null, hl(y))); its = null; }
+    });
+    return out;
+  };
+  const long = (p.secs || []).some(x => x.lines.length > 16);
+  // 图上的大标题和卡头标题一字不差时不再重复一遍
+  // 只统一全角半角和空白，不删标点（「课程 1:20」和「课程 120」不能算一样）
+  const norm = t => String(t || '').replace(/（/g, '(').replace(/）/g, ')').replace(/：/g, ':').replace(/\s+/g, ' ').trim();
+  const title = p.title && norm(p.title) !== norm(c.title) ? p.title : '';
+  return h('div', { class: 'plan' + (long ? ' long' : '') },
+    title || p.sub || src >= 0 ? h('div', { class: 'plan-h' },
+      h('div', null, title ? h('h2', null, hl(title)) : null, p.sub ? h('p', null, hl(p.sub)) : null),
       src >= 0 ? h('button', { class: 'plan-src', type: 'button', onclick: () => openLb(c, src, ctx) }, '看原图') : null) : null,
     (p.lines || []).length ? h('ul', { class: 'plan-l' }, p.lines.map(x => h('li', null, hl(x)))) : null,
     (p.secs || []).length ? h('div', { class: 'plan-g' + (p.secs.length === 1 ? ' one' : '') }, p.secs.map((x, i) =>
       h('section', { class: 'plan-s' + (x.pic || x.gen ? ' has-pic' : '') + (isRed(x.color) ? ' rc' : ''), style: x.color ? `--c:${x.color}` : null },
         pic(x),
-        h('div', { class: 'plan-b' }, h('h3', null, hl(x.t)), x.lines.map(y => h('p', null, hl(y))))))) : null,
+        h('div', { class: 'plan-b' }, h('h3', null, hl(x.t)), body(x))))) : null,
     (p.foot || []).length ? h('div', { class: 'plan-f' }, p.foot.map(x => h('p', null, hl(x)))) : null);
 }
 function codeEl(c) {
@@ -616,6 +636,17 @@ function codeEl(c) {
   const label = `展开全部（${lines} 行）`;
   const btn = h('button', { class: 'more', type: 'button', onclick: () => { btn.textContent = pre.classList.toggle('fold') ? label : '收起'; } }, label);
   return h('div', { class: 'codew' }, pre, btn);
+}
+/* 每张图就是一个选项的多选卡（八张图挑哪几张返修）：直接在图下勾，不用上面看图、下面再从一排同名按钮里找对应的 */
+const onPics = c => {
+  if (!c.multi || c.status !== 'pending' || tileMode(c)) return false;
+  const ms = (c.options || []).filter(x => x.media != null).map(x => x.media);  // 一图对一个选项、图都看得见才算；两个选项共用一张图的照旧用按钮
+  return ms.length > 1 && new Set(ms).size === ms.length && ms.every(i => c.media?.[i] && c.media[i].role !== 'src');
+};
+const keyNo = i => i < 9 ? String(i + 1) : i === 9 ? '0' : '';
+function paintPicks(root, c) {
+  const sel = S.multi.get(c.id) || new Set();
+  root?.querySelectorAll('.fck').forEach(b => { const on = sel.has(b.dataset.oid); b.setAttribute('aria-checked', String(on)); b.closest('.fig').classList.toggle('sel', on); });
 }
 function mediaStage(c, ctx, o, only) {
   const all = c.media || [], keep = only || all.map((_, i) => i).filter(i => all[i].role !== 'src'), media = keep.map(i => all[i]);
@@ -651,16 +682,19 @@ function mediaStage(c, ctx, o, only) {
       if (e.target.tagName === 'VIDEO') return;
       openLb(c, i, ctx);
     });
+    const pk = opt && onPics(c), pn = pk ? keyNo(c.options.indexOf(opt)) : '';
     const txt = opt ? (m.caption || '') : [m.label, m.caption ? ' · ' + m.caption : ''].join('');
     const cap = h('div', { class: 'cap' + (txt ? ' txt' : '') },
-      opt ? h('span', { class: 'lt' + (opt.label.length > 3 ? ' long' : '') }, hl(opt.label)) : (isBroken(m.label) ? h('i', { class: 'dot' }) : null),
+      pk ? h('button', { class: 'fck', type: 'button', role: 'checkbox', 'data-oid': opt.id, title: pn ? '按 ' + pn + ' 也能勾' : null, onclick: () => choose(c, opt.id, ctx) }, h('span', { class: 'tile-ck', 'aria-hidden': 'true' }), pn ? h('i', null, pn) : null, h('span', null, hl(opt.label)))
+        : opt ? h('span', { class: 'lt' + (opt.label.length > 3 ? ' long' : '') }, hl(opt.label)) : (isBroken(m.label) ? h('i', { class: 'dot' }) : null),
       opt && opt.rec ? h('span', { class: 'rec' }, '推荐') : null,
       opt && mineOf(c).ids.has(opt.id) ? h('span', { class: 'mine' }, mineOf(c).tag) : null,
       h('span', { class: 'ct', title: txt || null }, hl(txt)),
       m.kind === 'video' ? h('button', { class: 'zoom', type: 'button', onclick: () => openLb(c, i, ctx) }, '放大') : null,
-      opt && canRevise(c, opt) ? reviseBtn(c, opt, ctx, 'rv cap-rv') : null);  // 图下说明行不放话筒（会把带推荐的那格挤成两行、图变矮）；点「要改…」后意见框里有
+      opt && !hasSay(c) && canRevise(c, opt) ? reviseBtn(c, opt, ctx, 'rv cap-rv') : null);  // 图下说明行不放话筒（会把带推荐的那格挤成两行、图变矮）；点「要改…」后意见框里有
     st.append(h('figure', { class: 'fig' + (opt ? ' pick' : '') + (opt && opt.rec ? ' rec' : '') + (opt && mineOf(c).ids.has(opt.id) ? ' mine' : '') }, frame, cap));
   });
+  paintPicks(st, c);
   let x0 = null, y0 = null;
   st.addEventListener('touchstart', e => { if (e.touches.length === 1) { x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; } }, { passive: true });
   st.addEventListener('touchend', e => {
@@ -674,11 +708,18 @@ function mediaStage(c, ctx, o, only) {
 // 底栏多高，图区就让出多高（标题行数、链接、正在写意见都会变高）
 let sheetRO;
 function watchSheet(root) {
-  const info = $('.info', root);
+  const info = $('.info', root), say = $(':scope > .say', root), sheet = root.classList.contains('sheet');
   sheetRO?.disconnect();
-  if (!info || !root.classList.contains('sheet') || typeof ResizeObserver === 'undefined') return root.style.removeProperty('--sheet');
-  sheetRO = new ResizeObserver(() => root.style.setProperty('--sheet', Math.ceil(info.getBoundingClientRect().height) + 'px'));
-  sheetRO.observe(info);
+  root.style.removeProperty('--sheet'); root.style.removeProperty('--sayh');
+  if (typeof ResizeObserver === 'undefined' || !(say || (info && sheet))) return;
+  // 手机上输入框这行贴在最底（--sayh），选项条、题目钉在它上面；图区让出的是两块加起来
+  sheetRO = new ResizeObserver(() => requestAnimationFrame(() => {
+    const s = say ? Math.ceil(say.getBoundingClientRect().height) : 0;
+    root.style.setProperty('--sayh', s + 'px');
+    if (sheet && info) root.style.setProperty('--sheet', Math.ceil(info.getBoundingClientRect().height) + s + 'px');
+  }));
+  if (say) sheetRO.observe(say);
+  if (sheet && info) sheetRO.observe(info);
 }
 
 // 标题过长（比如把 180 字的结论整段塞进标题：桌面 4 行、手机 9 行，选项和补充信息都被往下挤）：
@@ -689,15 +730,22 @@ function splitTitle(t) {
   const i = cs.findIndex((ch, k) => k >= 4 && k <= 40 && (ch === '：' || ch === ':'));
   return i < 0 ? [t, ''] : [cs.slice(0, i).join('').trim(), cs.slice(i + 1).join('').trim()];
 }
+const kinEl = c => batchable(c) ? h('a', { class: 'kin', href: '/batch/' + c.id, 'data-nav': true, title: '同一个会话推的、选项一样的几张，列在一起一次定完（按 B）' }, `同类 ${kinOf(c).length} 张，一起定`, h('i', { 'aria-hidden': 'true' }, '→')) : null;
 function infoEl(c, ctx, o) {
   const [tt, tsub] = splitTitle(c.title);
   return h('div', { class: 'info' },
-    h('div', { class: 'seq' + (pad(c.seq).length > 3 ? ' w4' : ''), title: '在 Claude 里说「' + pad(c.seq) + ' 返修 …」就能指这一张' }, pad(c.seq)),
     h('div', { class: 'tt' },
-      o.compact ? null : h('span', { class: 'proj', style: `--pc:${pcol(c.project)[0]}` }, pname(c.project)),
-      // 长标题在手机上字号小一档：三位数编号挤窄了标题列，40 字的标题会折成四行（441）；
+      // 编号、项目、等了多久排一行小字，题目才是主角
+      h('div', { class: 'meta' },
+        h('span', { class: 'seq n', title: '在 Claude 里说「' + pad(c.seq) + ' 返修 …」就能指这一张' }, pad(c.seq)),
+        o.compact ? null : h('span', { class: 'proj', style: `--pc:${pcol(c.project)[0]}` }, pname(c.project)),
+        c.status === 'pending' ? h('span', { class: 'age', 'data-ago': c.created }, ago(c.created)) : null,
+        c.repeat > 1 ? h('span', { class: 'rp-m' }, `又推了 ${c.repeat - 1} 次`) : null),
+      // 长标题在手机上字号小一档：三位数编号挤窄了标题列，40 字的标题会折成四行；
       // 35 字以上再小一档（36 字的标题曾折成四行）
       h('h1', { class: [...tt].length > 34 ? 'long xlong' : [...tt].length > 30 ? 'long' : null }, hl(tt)),
+      c.repeat > 1 ? h('p', { class: 'rpt' }, `同样的卡又推了 ${c.repeat - 1} 次，已并进这一张 · 最近一次 ${ago(c.repeat_at || c.updated)}`) : null,
+      o.review || o.compact ? null : kinEl(c),
       tsub ? h('p', { class: 'tsub' }, hl(tsub)) : null,
       c.sub ? h('p', null, hl(c.sub)) : null,
       linksEl(c, o),  // 四宫格里也显示链接：要先看网页的卡在副屏上不能看不出来
@@ -705,7 +753,7 @@ function infoEl(c, ctx, o) {
     o.review ? rvActs(c, ctx) : actsEl(c, ctx));
 }
 
-// 完成卡里做完的站点、版本页：图里写的网址点不了，单独排一行可点的链接（450）
+// 完成卡里做完的站点、版本页：图里写的网址点不了，单独排一行可点的链接
 // 原来是和标题同色的小药丸，「选题页已上线，看完再挑」这种要先看网页的卡容易漏看——
 // 改深色按钮 + 网址，没点开过的标「没打开过」（这台设备记住点过哪些）；没图的文字题第一个链接放到选项上方（lkHero）
 let lkSeen;
@@ -748,51 +796,75 @@ function lkHero(c, o) {
 
 function actsEl(c, ctx) {
   if (S.note && S.note.id === c.id && c.status === 'pending') return noteEl(c, ctx);
-  const opts = c.options || [];
+  const all = c.options || [], opts = onPics(c) ? all.filter(x => x.media == null) : all;
   const sel = S.multi.get(c.id) || new Set();
   const box = h('div', { class: 'acts' });
+  const many = !tileMode(c) && opts.length > 4, bar = many ? h('span', { class: 'optrow' }) : box;
+  if (many) { box.classList.add('many'); box.append(bar); }
   if (!tileMode(c)) opts.forEach((x, i) => {
-    const cls = 'b' + (x.media != null && x.label.length <= 2 ? ' lt' : '') + (x.style === 'good' ? ' go' : x.style === 'bad' ? ' no' : '') + (x.rec ? ' rec' : '') + (sel.has(x.id) ? ' sel' : '');
-    // 「A · 一整句」这种选项名：手机按钮只显示 A，全名在图下面（429）
+    const cls = 'b' + (x.media != null && x.label.length <= 2 ? ' lt' : '') + (x.style === 'good' ? ' go' : x.style === 'bad' ? ' no' : '') + (x.rec ? ' rec' : '') + (sel.has(x.id) || S.pick.get(c.id) === x.id ? ' sel' : '');
+    // 「A · 一整句」这种选项名：手机按钮只显示 A，全名在图下面
     const pre = (x.label.match(/^\s*([A-Za-z0-9]{1,2}|[①-⑩])\s*[·.、:：]\s*\S/) || x.label.match(/^\s*([①-⑳])\s+\S/) || [])[1];
-    box.append(h('button', { class: cls + (pre ? ' hs' : ''), type: 'button', title: (x.desc ? x.desc + ' · ' : '') + '按 ' + (i + 1), 'data-oid': x.id, onclick: () => choose(c, x.id, ctx) },
+    bar.append(h('button', { class: cls + (pre ? ' hs' : ''), type: 'button', title: [x.desc, keyNo(all.indexOf(x)) && '按 ' + keyNo(all.indexOf(x))].filter(Boolean).join(' · ') || null, 'data-oid': x.id, onclick: () => choose(c, x.id, ctx) },
       x.rec ? h('b', { class: 'rtag' }, '推荐') : null,
       pre ? [h('span', { class: 'bl-full' }, hl(x.label)), h('span', { class: 'bl-short' }, pre)] : hl(x.label)));
-    if (x.style === 'bad' && !c.multi && c.status === 'pending' && !isPerm(c)) {
+    if (x.style === 'bad' && !c.multi && c.status === 'pending' && !isPerm(c) && !hasSay(c)) {
       const m = micBtn(voNote(c, x.id, cur => revise(cur, x.id, ctx)), `说「${x.label}」哪里要改：按住说话，松开变成文字`, 'big');
-      if (m) box.append(m);
+      if (m) bar.append(m);
     }
   });
-  // 手机上「③ ④ ⑤ … 都还油」混排：缩写成编号的按钮均分，没编号的按字长给够，不被截成「都…」（611）
+  // 手机上「③ ④ ⑤ … 都还油」混排：缩写成编号的按钮均分，没编号的按字长给够，不被截成「都…」
   const hs = box.querySelectorAll('.b.hs').length;
   if (hs && hs < box.querySelectorAll('.b[data-oid]').length) box.classList.add('mixs');
-  if (c.multi && !tileMode(c)) box.append(h('button', { class: 'b go', type: 'button', disabled: !sel.size, onclick: () => submit(c, [...sel], ctx) }, sel.size ? `确定（${sel.size} 项）` : '确定'));
+  if (c.multi && !tileMode(c)) box.append(h('button', { class: 'b go', type: 'button', disabled: !sel.size, onclick: () => submit(c, [...sel], ctx) }, sel.size ? `确定（${sel.size} 项）` : onPics(c) ? '先在图下勾选' : '确定'));
   // 手机上选项一长串，确定条在最底下够不着：底部常驻栏里也放一个
   if (c.multi && tileMode(c)) box.append(h('button', { class: 'b go mgo', type: 'button', disabled: !sel.size, onclick: () => submit(c, [...sel], ctx) }, sel.size ? `确定（${sel.size} 项）` : '先勾选'));
+  if (tileMode(c) && !c.multi && !docOpts(c).length && c.status === 'pending') box.append(quickOpts(c, ctx));
+  if (hasSay(c)) { box.classList.toggle('bare', !box.querySelector('.b[data-oid], .go')); return box; }  // 写话和「在对话里说」在底下那行（say.js）
   if (isPerm(c)) return box;
   const grp = chatGroup(c);
   // 两个小按钮竖着叠成一小列：按钮多的卡（429：A/B/C + 要改）横排会把标题挤成一列一个字。
   // 带颜色带图标的按钮：在对话里说（蓝）、在这里写意见（白）
   box.prepend(h('span', { class: 'chats' },
-    h('button', { class: 'chat c-talk', type: 'button', title: '意见在 Claude 对话里打，这些卡从这里清掉（按 C）；卡片弹出后你已经在对话里说过就不再提醒', onclick: () => toChat(c, ctx) },
-      h('i', { class: 'ci ci-talk' }), grp.length > 1 ? `这 ${grp.length} 张在对话里说` : '在对话里说'),
-    h('span', { class: 'cw' }, h('button', { class: 'chat c-write', type: 'button', title: '不选现成选项，直接在这里写全部意见（按 W）', onclick: () => freeNote(c, ctx) }, h('i', { class: 'ci ci-pen' }), '在这里写意见'),
+    h('button', { class: 'chat c-talk', type: 'button', title: '切到推这张卡的 Claude 会话，意见在那里打，这些卡从这里清掉（按 C）；卡片弹出后你已经在对话里说过就不再提醒', onclick: () => toChat(c, ctx) },
+      h('i', { class: 'ci ci-talk' }), grp.length > 1 ? [h('span', { class: 'lbl-l' }, `这 ${grp.length} 张在对话里说`), h('span', { class: 'lbl-s' }, `${grp.length} 张对话里说`)] : '在对话里说'),
+    h('span', { class: 'cw' }, h('button', { class: 'chat c-write', type: 'button', title: typed(c) ? `你写了还没交：「${ell(typed(c), 40)}」（按 W）` : '选项都不合适？自己写，写什么交什么（按 W）', onclick: () => freeNote(c, ctx) }, h('i', { class: 'ci ci-pen' }), h('span', { class: 'lbl-l' }, typed(c) ? '接着写' : '我自己写'), h('span', { class: 'lbl-s' }, typed(c) ? '接着写' : '自己写')),
       micBtn(voNote(c, '__note', cur => freeNote(cur, ctx)), '直接说意见：按住说话，松开变成文字'))));
   return box;
+}
+
+/* 手机：图和方案长，选项被推到好几屏以下时，底栏先给一排小按钮，不用先滑到底才能定；选项卡滑进视野它就收起来 */
+function quickOpts(c, ctx) {
+  return h('div', { class: 'qopts', role: 'group', 'aria-label': '选项' }, (c.options || []).map((x, i) =>
+    h('button', { class: 'qo' + (S.pick.get(c.id) === x.id ? ' sel' : '') + (x.rec ? ' rec' : '') + (x.style === 'bad' ? ' no' : ''), type: 'button', 'data-oid': x.id, onclick: () => choose(c, x.id, ctx) },
+      h('i', null, i + 1), h('span', null, hl(x.label)), x.rec ? h('b', null, '推荐') : null)));
+}
+let tilesIO;
+function watchTiles(root) {
+  tilesIO?.disconnect(); root.classList.remove('far');
+  const t = $('.tiles', root);
+  if (!t || innerWidth > 760 || typeof IntersectionObserver === 'undefined') return;
+  tilesIO = new IntersectionObserver(([e]) => root.classList.toggle('far', !e.isIntersecting && e.boundingClientRect.top > 0), { rootMargin: '0px 0px -190px 0px' });
+  tilesIO.observe(t);
 }
 
 const FACT_NAME = { '画面产品': '产品', '上次崩因': '上次', '这次改法': '这次' };
 function factsEl(c, o) {
   const fs = (c.facts || []).filter(([k]) => !/^(文件|路径)/.test(k));
   const rv = (c.options || []).some(x => canRevise(c, x));
-  const keys = hover && !o.compact ? h('span', { class: 'keys' }, (c.options || []).slice(0, 4).map((x, i) => `${i + 1} ${x.label}`).join('　') + (rv ? '　Shift + 数字 选它并写意见' : '') + (c.multi ? '　回车确定' : '') + (isPerm(c) ? '　← → 翻页' : docOpts(c).length > 1 ? '　← → 换一稿　W 在这里写意见　C 在对话里说　Z 撤回' : '　W 在这里写意见　C 在对话里说　← → 翻页　Z 撤回')) : null;
+  const nopt = Math.min(9, (c.options || []).length), ten = (c.options || []).length > 9;
+  const k = (key, what) => h('span', { class: 'nw' }, h('kbd', null, key), what);
+  const keys = hover && !o.compact ? h('span', { class: 'keys' }, k(nopt > 1 ? `1–${nopt}${ten ? '、0' : ''}` : '1', c.multi ? '勾选' : '选它'), rv ? k('Shift + 数字', '选它，再补一句') : null, c.multi ? k('回车', '确定') : null,
+    batchable(c) ? k('B', '同类一起定') : null, isPerm(c) ? null : [k('W', '写话'), k('C', '在对话里说')], docOpts(c).length > 1 ? k('← →', '换一稿') : queue(S.route?.slug).length > 1 || o.review ? k('← →', '翻页') : null, isPerm(c) ? null : k('Z', '撤回')) : null;
   if (!fs.length && !keys) return null;
-  return h('div', { class: 'facts' }, fs.map(([k, v]) => h('span', null, h('b', null, FACT_NAME[k] || k), hl(v))), keys);
+  // 正在输入框里写的时候，换成这会儿有用的几个键
+  const typing = keys && hasSay(c) ? h('span', { class: 'keys keys-s' }, k('回车', '交'), k('Shift + 回车', '换行'), k('Esc', '回到选项，字留着')) : null;
+  return h('div', { class: 'facts' }, fs.map(([k, v]) => h('span', null, h('b', null, FACT_NAME[k] || k), hl(v))), keys, typing);
 }
 
 function railEl(q, ctx) {
   const id = S.cur[ctx.key];
-  return h('nav', { class: 'rail', 'aria-label': '待定队列' }, q.map(c => {
+  return h('nav', { class: 'rail', 'aria-label': '待定队列', hidden: q.length < 2 }, q.map(c => {
     const m = (c.media || []).find(x => x.kind === 'img');
     return h('button', { class: c.id === id ? 'on' : '', type: 'button', title: pad(c.seq) + ' ' + c.title, onclick: () => { S.cur[ctx.key] = c.id; render(); } },
       m ? h('img', { src: m.thumb || m.src, alt: '', loading: 'lazy' }) : h('span', { class: 'ph' }, pad(c.seq)),
@@ -810,10 +882,26 @@ function step(ctx, d) {
 }
 
 /* ---------- 判断 ---------- */
+/* 写了字就以字为准。起因：卡片这边写着意见时点别的选项、
+   按取消、断网，字也会丢。规矩：每张卡各留一份没交的字（刷新也在）；有没交的字时，点任何选项都不直接提交，先摆出来让他定「一起交」还是「只选不附」；
+   只有真交上去了才清掉。所有提交都走 submit()，闸就设在那里，新加的按钮不用各自记得。 */
+const ND = {
+  k: id => 'nd:' + id, m: new Map(),
+  get(id) { if (this.m.has(id)) return this.m.get(id); let t = ''; try { t = sessionStorage.getItem(this.k(id)) || ''; } catch {} this.m.set(id, t); return t; },
+  set(id, t) { const ok = this.put(id, t); if (!ok && !this.told) { this.told = true; toast('这个浏览器存不下没交的字，交之前别刷新页面'); } return ok; },
+  put(id, t) { this.m.set(id, t); try { t ? sessionStorage.setItem(this.k(id), t) : sessionStorage.removeItem(this.k(id)); return true; } catch { return !t; } },
+};
+const typed = c => (S.note && S.note.id === c.id ? S.note.text || '' : ND.get(c.id)).trim();
+const ell = (t, n) => { t = [...String(t).replace(/\s+/g, ' ').trim()]; return t.length > n ? t.slice(0, n).join('') + '…' : t.join(''); };
 function choose(c, oid, ctx) {
-  if (c.status !== 'pending') return;
+  if (!open1(c)) return;
   const x = (c.options || []).find(o => o.id === oid);
-  if (!c.multi && x && x.style === 'bad') return revise(c, oid, ctx);
+  if (hasSay(c) && !c.multi && x) {
+    const text = typed(c), again = S.pick.get(c.id) === oid;
+    if (x.style === 'bad' ? !(again && text) : text && !again) return sayPick(c, oid, ctx, !text);
+    return submit(c, [oid], ctx, text, true);
+  }
+  if (!c.multi && x && x.style === 'bad') return typed(c) && !(S.note && S.note.id === c.id && S.note.oid === oid) ? submit(c, [oid], ctx) : revise(c, oid, ctx);   // 写着别的字又点「要改」：也先问怎么交
   if (c.multi) {
     const sel = S.multi.get(c.id) || new Set();
     sel.has(oid) ? sel.delete(oid) : sel.add(oid);
@@ -825,7 +913,8 @@ function choose(c, oid, ctx) {
 }
 function revise(c, oid, ctx) {
   if (c.status !== 'pending') return;
-  S.note = { id: c.id, oid, text: S.note && S.note.id === c.id ? S.note.text : '' };
+  if (hasSay(c)) return sayPick(c, oid, ctx, true);
+  S.note = { id: c.id, oid, text: S.note && S.note.id === c.id ? S.note.text : ND.get(c.id) };
   S.cur[ctx.key] = c.id;
   refreshActs(c, ctx);
 }
@@ -834,24 +923,26 @@ function refreshActs(c, ctx) {
   docRedraw(c, ctx, true);
   const t = host && $('.tiles', host);
   if (t) t.replaceWith(tilesEl(c, ctx));
+  if (host) { paintPicks(host, c); paintSay(sayIn(c.id, host), S.byId.get(c.id) || c, ctx); }
   const a = host && $('.acts', host);
   if (a) a.replaceWith(actsEl(c, ctx));
   else { if (host && host._ui) host._ui.rev = null; render(); }
 }
 function freeNote(c, ctx) {
   if (c.status !== 'pending' || isPerm(c)) return;
-  S.note = { id: c.id, oid: '__note', text: S.note && S.note.id === c.id ? S.note.text : '' };
+  if (hasSay(c)) return sayFocus(c.id);
+  S.note = { id: c.id, oid: '__note', text: S.note && S.note.id === c.id ? S.note.text : ND.get(c.id) };
   S.cur[ctx.key] = c.id;
   refreshActs(c, ctx);
 }
 function multiNote(c, ctx) {
   const ids = [...(S.multi.get(c.id) || [])];
   if (!ids.length || c.status !== 'pending') return;
-  S.note = { id: c.id, oid: '__multi', ids, text: S.note && S.note.id === c.id ? S.note.text : '' };
+  S.note = { id: c.id, oid: '__multi', ids, text: S.note && S.note.id === c.id ? S.note.text : ND.get(c.id) };
   refreshActs(c, ctx);
 }
 function noteEl(c, ctx) {
-  const free = S.note.oid === '__note', many = S.note.oid === '__multi';
+  const free = S.note.oid === '__note', many = S.note.oid === '__multi', ask = !!S.note.ask;
   const x = free ? { id: 'note', label: '写意见', style: 'bad' }
     : many ? { id: '__multi', label: (c.options || []).filter(o => S.note.ids.includes(o.id)).map(o => o.label).join('、') }
     : (c.options || []).find(o => o.id === S.note.oid) || { id: S.note.oid, label: '返修', style: 'bad' };
@@ -860,25 +951,33 @@ function noteEl(c, ctx) {
   const ta = h('textarea', { class: 'note', rows: 2, placeholder: tip, 'aria-label': x.label + '意见' });
   ta._cid = c.id;
   ta.value = S.note.text || '';
-  ta.addEventListener('input', () => { if (S.note) S.note.text = ta.value; });
+  const ids0 = many ? [...S.note.ids] : [x.id];   // 开这个框时选的是什么，交的就是什么
+  ta.addEventListener('input', () => { if (S.note && S.note.id === c.id) S.note.text = ta.value; ND.set(c.id, ta.value); });
+  const give = note => { const ids = ids0; ND.set(c.id, note || ta.value); if (S.note && S.note.id === c.id) S.note = null; submit(c, ids, ctx, note, true); };
   const send = () => {
     const note = ta.value.trim();
     if (free && !note) { ta.focus(); return; }
-    const ids = many ? S.note.ids : [x.id];
-    S.note = null; submit(c, ids, ctx, note);
+    give(note);
   };
-  const cancel = () => { S.note = null; refreshActs(c, ctx); };
+  const cancel = () => { const t = ta.value.trim(), kept = ND.set(c.id, ta.value); if (S.note && S.note.id === c.id) S.note = null; refreshActs(c, ctx); if (t) toast(kept ? `没交，字给你留着了：「${ell(t, 20)}」` : `没交，字先留着，别刷新页面：「${ell(t, 20)}」`); };
   ta.addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); send(); }
     else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancel(); }
   });
   noteFocus(ta);
-  return h('div', { class: 'acts noting' }, free ? h('div', { class: 'nfor' }, h('b', null, '直接写意见'), ' · 不选现成选项') : bad ? null : h('div', { class: 'nfor' }, h('b', null, x.label), many ? ' · 附意见' : ' · 要改'), ta,
+  // 写着字时点了选项：不替你猜，把「选了什么」和「写了什么」一起摆出来
+  if (ask) return h('div', { class: 'acts noting' }, h('div', { class: 'nfor' }, '你选了 ', h('b', null, x.label), '，还写了字，怎么交？'), ta,
+    h('div', { class: 'nbtns askb' },
+      h('button', { class: 'tx', type: 'button', onclick: cancel }, '先不交'),
+      h('button', { class: 'tx', type: 'button', onclick: () => give('') }, '只选，不附这段字'),
+      isPerm(c) ? null : h('button', { class: 'tx', type: 'button', onclick: () => { S.note = { id: c.id, oid: '__note', text: ta.value }; refreshActs(c, ctx); } }, '不选了，只交这段字'),
+      h('button', { class: 'b no', type: 'button', onclick: send }, '一起交')));
+  return h('div', { class: 'acts noting' }, free ? h('div', { class: 'nfor' }, h('b', null, '我自己写'), ' · 不选现成选项，写什么交什么') : bad ? null : h('div', { class: 'nfor' }, h('b', null, x.label), many ? ' · 附意见' : ' · 要改'), ta,
     h('div', { class: 'nbtns' },
       h('span', { class: 'nh' }, '回车提交 · Shift + 回车换行 · Esc 取消'),
       micBtn(voNote(c, S.note.oid, () => {}), '接着说：按住说话，松开把字接在后面'),
       h('button', { class: 'tx', type: 'button', onclick: cancel }, '取消'),
-      h('button', { class: 'b no', type: 'button', onclick: send }, free ? '提交意见' : bad ? '提交' + x.label : '提交意见')));
+      h('button', { class: 'b no', type: 'button', onclick: send }, free ? '就按这个交' : bad ? '提交' + x.label : '提交意见')));
 }
 // 语音填进来的意见框：电脑上照常聚焦好按回车，手机上不聚焦、免得键盘弹出来挡住
 function noteFocus(ta) {
@@ -887,74 +986,146 @@ function noteFocus(ta) {
 }
 function ctxHost(ctx) { return [$('#main'), ...$$('.q .qb')].find(el => el._ctx === ctx); }
 
-async function submit(c, choice, ctx, note) {
-  if (!choice.length || c.status !== 'pending') return;
+// sure：意见框里已经看着字点的「交」，不用再问。返回真的交上去没有
+/* 这张现在能不能定：以最新的状态为准（手里这份可能是上一次画的），刚换上来的先等一下 */
+const open1 = (c, seen) => (S.byId.get(c.id) || c).status === 'pending' && (seen || performance.now() >= (S.lock.get(c.id) || 0));
+async function submit(c, choice, ctx, note, sure) {
+  if (!choice.length || !open1(c, note !== undefined)) return false;
+  if (!sure && note === undefined && typed(c) && hasSay(c)) {  // 多选点「确定」、看大图里点选：写着话就一起带上 / 先放进输入框
+    if (!c.multi) return sayPick(c, choice[0], ctx), false;
+    note = typed(c);
+  } else if (!sure && note === undefined && typed(c)) {
+    const text = S.note && S.note.id === c.id ? S.note.text : ND.get(c.id);
+    S.note = { id: c.id, oid: choice.length === 1 ? choice[0] : '__multi', ids: choice, text, ask: true };
+    if (ctx) S.cur[ctx.key] = c.id;
+    refreshActs(c, ctx); return false;
+  }
+  const was = ND.get(c.id);   // 交的这一刻留着的字；回执到了，期间又写的不动
   const labels = (c.options || []).filter(x => choice.includes(x.id)).map(x => x.label).join('、') || '写了意见';
-    c.status = 'answered';
-  S.multi.delete(c.id);
+  const num = h('span', { class: 'n' }, pad(c.seq)), said = ` ${labels}${note ? `：「${ell(note, 40)}」` : ''} · `;
+  const it = { key: newKey(), id: c.id, choice, note: note || '', device: device(), at: Date.now() };
+  const back = isPerm(c) ? null : () => undo(c.id, ctx, it);
+  S.multi.delete(c.id); S.pick.delete(c.id);
+  OUT.put(it); setCards();
+  S.last = isPerm(c) ? null : [c.id, it.key];  // 按 Z 撤的是最后点的那张，不是最后回执到的那张
   render();
   try {
-    const r = await api('/api/cards/' + c.id + '/answer', { method: 'POST', body: { choice, note: note || '', device: device() } });
+    const r = await OUT.send(it, () => toast([num, said + (it.kept ? '网络慢，先记在这台上，正在往上交' : '网络慢，正在重试；这台存不下东西，先别关这一页')], back, '', 90000));
+    gotCard(r);
+    if (r.answer?.key !== it.key) { if (S.last?.[1] === it.key) S.last = null; render(); toast([num, r.status === 'pending' ? ' 这次选择已经在别处撤回了，还在板上' : ' 已经在别处定过了，以那边的为准']); return false; }
+    if (ND.get(c.id) === was) ND.set(c.id, '');
     const perm = isPerm(c);
-    S.last = perm ? null : c.id;
-    const where = perm ? '已交给 Claude' : !c.session ? '已记下' : r.listening ? '已传给 Claude' : 'Claude 下次查看时收到';
-    toast([h('span', { class: 'n' }, pad(c.seq)), ` ${labels}${note ? '（附意见）' : ''} · ${where}`], perm ? null : () => undo(c.id, ctx));
+    const jump = c.app?.url && (c.options || []).some(x => x.jump && choice.includes(x.id));
+    const where = jump ? (device() === 'Mac' ? '正在打开 app 里的这个会话' : 'Mac 上的 Claude 会切到「' + (c.app.t || '这个会话') + '」')
+      : perm ? '已交给 Claude' : !c.session ? '已记下' : r.listening ? '已传给 Claude' : 'Claude 下次查看时收到';
+    toast([num, said + where], back, '', 0, back && !note && !c.multi && !jump && choice[0] !== 'note' ? ['补一句', () => sayMore(c, choice[0], ctx, it)] : null);
+    // 跳回原会话：板开在 Mac 上就当场用深链接打开；别的设备由 Mac 上的 decide listen 替你切过去
+    if (jump && canOpen(c)) openApp(c);
   } catch (e) {
-    c.status = 'pending'; render();
-    toast('没提交上：' + e.message);
+    if (S.last?.[1] === it.key) S.last = null;
+    if (e.code === -1 || e.code === 401) return false;  // 还没交上去就点了撤回：undo 那边接着收尾；登录过期：留在本机，登录后接着交
+    if (note && ND.get(c.id) === was) ND.set(c.id, note);
+    if (note && hasSay(S.srv.get(c.id) || c)) { if (choice[0] !== 'note' && !c.multi) S.pick.set(c.id, choice[0]); if (ctx && !sayBusy(c.id)) S.cur[ctx.key] = c.id; }  // 正在别的卡上写就不抢过去
+    else if (note && !S.note) { S.note = { id: c.id, oid: choice.length > 1 ? '__multi' : choice[0] === 'note' ? '__note' : choice[0], ids: choice, text: ND.get(c.id) || note }; if (ctx) S.cur[ctx.key] = c.id; }   // 正在别的卡上写就不抢过去，字留在原卡上
+    render();
+    toast('没提交上：' + e.message + (note ? '。你写的字还在' : ''));
+    recheck(c.id); return false;
   }
-  loadState().catch(() => {});
+  loadState();
+  return true;
 }
-async function undo(cid, ctx) {
-  try {
-    await api('/api/cards/' + cid + '/reopen', { method: 'POST', body: {} });
-    if (ctx) S.cur[ctx.key] = cid;
-    toast('已撤回，重新定这一张');
-    await loadState();
-  } catch (e) { toast('撤回失败：' + e.message); }
+/* 撤回只撤那一次提交（认提交号）：这台上立刻放回待定，送不出去就一直重试；晚到的旧提交、后来重新选的都不会弄混 */
+async function undo(cid, ctx, it) {
+  if (ctx) S.cur[ctx.key] = cid;
+  const key = it?.key || S.srv.get(cid)?.answer?.key;
+  if (!key) {  // 以前的卡、命令行记的答案没有提交号
+    try { gotCard(await api('/api/cards/' + cid + '/reopen', { method: 'POST', body: {} })); render(); toast('已撤回，重新定这一张'); }
+    catch (e) { toast('撤回失败：' + e.message); }
+    return;
+  }
+  await undoAll([[cid, key]], '已撤回，重新定这一张');
+}
+async function undoAll(xs, msg) {
+  const jobs = xs.map(([id, key]) => {
+    const it = OUT.items.get(key), a = it || S.srv.get(id)?.answer; if (it) OUT.drop(it);  // 还在路上的那次不再交
+    if (a?.note && a.key === key && !ND.get(id)) {  // 撤的就是这一次：写过的字、选过的项放回输入框（别处后来定的那份不动）
+      ND.set(id, a.note); const ch = (a.choice || []).filter(x => x !== 'note');
+      if (S.srv.get(id)?.multi) S.multi.set(id, new Set(ch)); else if (ch[0]) S.pick.set(id, ch[0]);
+    }
+    return OUT.send({ undo: true, key, id, at: Date.now() }, () => toast('这台上已经撤回了；网络慢，正在告诉服务端', null, '', 90000));
+  });
+  OUT.kick(); setCards(); render(); toast(msg);
+  const done = await Promise.allSettled(jobs), bad = done.filter(r => r.status === 'rejected' && r.reason?.code !== -1);
+  done.forEach((r, i) => r.status === 'fulfilled' ? gotCard(r.value) : recheck(xs[i][0]));
+  const still = done.filter(r => r.value?.status === 'answered').length;
+  render();
+  if (bad.length || still) toast(bad.length ? `有 ${bad.length} 张没撤成：${bad[0].reason.message}` : '这张后来又定过，以后来的为准');
 }
 
-/* 「在对话里说」：同一个 Claude 会话推来的待定卡一起清掉，那个会话会收到通知 */
+/* 跳到推卡的那个会话：由 Mac 上收答案的 decide listen 切过去，断了由每分钟的巡检切；
+   板开在 Mac 上、又没有 listen 在等时（服务端说 open），网页自己用深链接打开 app */
+const appOf = c => c.app?.url || '';
+const appName = c => { const t = [...(c.app?.t || '这个会话')]; return t.length > 24 ? t.slice(0, 24).join('') + '…' : t.join(''); };
+const canOpen = c => device() === 'Mac' && Boolean(appOf(c));
+function openApp(c) {
+  try { location.href = appOf(c); } catch (e) { toast('没能打开 app：' + e.message); }
+}
+/* 「在对话里说」：同一个 Claude 会话推来的待定卡一起清掉，那个会话会收到通知，并切到那个会话 */
 function chatGroup(c) {
   return c.session ? S.cards.filter(x => x.status === 'pending' && x.session === c.session) : [c];
 }
 async function toChat(c, ctx) {
   askNotify();
+  // 卡一清，写的字跟着没：这一组每张没交的字都先复制好，复制不成就不清卡
+  const pack = () => chatGroup(c).filter(x => x.status === 'pending').map(x => x.id + '|' + typed(x)).join('\n'), had = pack();
+  const left = chatGroup(c).filter(x => x.status === 'pending' && typed(x));
+  const mineText = left.map(x => (left.length > 1 ? `${pad(x.seq)} ${x.title}：` : '') + typed(x)).join('\n');
+  if (mineText) {
+    try { await navigator.clipboard.writeText(mineText); }
+    catch { if (S.note?.id !== c.id && typed(c)) freeNote(c, ctx); return toast('你写的字没能自动复制，卡先不清。把字复制走，或者直接在这里交'); }
+    if (pack() !== had) return toast('刚刚又有变化，再点一次「在对话里说」');
+    if (S.note && left.some(x => x.id === S.note.id)) S.note = null;
+  }
   const grp = chatGroup(c).filter(x => x.status === 'pending');
   if (!grp.length) return;
-  grp.forEach(x => { x.status = 'answered'; S.multi.delete(x.id); });
-  render();
+  const back = () => { grp.forEach(x => S.hide.delete(x.id)); setCards(); render(); };
+  grp.forEach(x => { S.hide.add(x.id); S.multi.delete(x.id); });
+  setCards(); render();
   try {
-    const r = await api('/api/chat', { method: 'POST', body: { ids: grp.map(x => x.id), device: device() } });
+    const r = await api('/api/chat', { method: 'POST', body: { ids: grp.map(x => x.id), device: device(), can_open: canOpen(c) } });
     const seqs = r.seqs.map(pad);
     const span = seqs.length > 2 ? `${seqs[0]}–${seqs[seqs.length - 1]}` : seqs.join('、');
     // 卡片弹出后你已经在那个对话里发过消息：算说过了，不计时提醒
     const said = (r.said || []).length === r.seqs.length;
     const mins = Math.round((S.chatWait || 900) / 60);
-    const where = !c.session ? '已清掉' : said ? '你已经在对话里说过，不再提醒'
-      : (r.listening ? '已告诉 Claude，去对话里说吧' : 'Claude 下次查看时知道') + `；${mins} 分钟没说会提醒`;
+    const jump = !appOf(c) ? '' : r.open || canOpen(c) ? `正在切到「${appName(c)}」`
+      : `Mac 上的 Claude ${r.hearing ? '' : '一分钟左右'}会切到「${appName(c)}」`;
+    const where = !c.session ? '已清掉' : said ? jump || '你已经在对话里说过，不再提醒'
+      : (jump || (r.listening ? '已告诉 Claude，去对话里说吧' : 'Claude 下次查看时知道')) + `；${mins} 分钟没说会提醒`;
     S.last = null;
-    toast([h('span', { class: 'n' }, span), ` 在对话里说 · ${where}`], async () => {
+    toast([h('span', { class: 'n' }, span), ` 在对话里说 · ${mineText ? '你写的字已复制，过去粘贴就行；' : ''}${where}`], async () => {
       try { for (const id of r.ids) await api('/api/cards/' + id + '/reopen', { method: 'POST', body: {} }); toast('已撤回'); await loadState(); }
       catch (e) { toast('撤回失败：' + e.message); }
     });
+    if (r.open) openApp(c);
   } catch (e) {
-    grp.forEach(x => { x.status = 'pending'; }); render();
+    back();
     toast('没清掉：' + e.message);
   }
-  loadState().catch(() => {});
+  loadState().then(back);
 }
 
 let toastTimer = null;
-function toast(content, onUndo, hint) {
-  const el = $('#toast'), b = $('#toast-b');
+function toast(content, onUndo, hint, ms, more) {
+  const el = $('#toast'), b = $('#toast-b'), m = $('#toast-c');
+  m.hidden = !more; m.textContent = more ? more[0] : ''; m.onclick = more ? () => { el.hidden = true; more[1](); } : null;
   $('#toast-t').replaceChildren(...[content].flat());
   b.hidden = !onUndo;
   b.onclick = onUndo ? () => { el.hidden = true; onUndo(); } : null;
   el.hidden = false;
   el.title = hint || '';
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, onUndo ? 10000 : 3500);
+  toastTimer = setTimeout(() => { el.hidden = true; }, ms || (onUndo ? 10000 : 3500));
 }
 
 /* ---------- 四宫格 ---------- */
@@ -974,7 +1145,7 @@ function renderGrid(main, slugs) {
       const body = h('div', { class: 'qb' });
       body._ctx = { slug, key: 'g' + i + ':' + slug };
       const q = h('section', { class: 'q', onpointerdown: () => { S.activeQ = i; $$('.q').forEach((x, j) => x.classList.toggle('act', j === i)); } },
-        h('div', { class: 'qh' }, sel, count, h('a', { href: '/p/' + slug, target: '_blank', rel: 'noopener', style: 'margin-left:auto' }, '单独窗口')), body);
+        h('div', { class: 'qh' }, sel, count, h('a', { href: '/p/' + slug, target: '_blank', rel: 'noopener', class: 'solo' }, '单独窗口')), body);
       quads.append(q);
       return { slug, sel, count, body };
     });
@@ -1018,7 +1189,7 @@ function markHits(t, hits) {
   const re = new RegExp('(' + ws.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')', 'ig');
   return t.split(re).filter(Boolean).map(p => ws.some(w => w.toLowerCase() === p.toLowerCase()) ? h('mark', null, p) : p);
 }
-/* 已定列表 + 搜索（10-21 用户定）：边打边搜（编号、标题、选项、意见、备注，字面 + 模糊），回车交给配置的对话模型按意思找 */
+/* 已定列表 + 搜索：边打边搜（编号、标题、选项、意见、备注，字面 + 模糊），回车交给配置的对话模型按意思找 */
 function renderDone(main) {
   let ui = main._done;
   if (!ui) {
@@ -1052,7 +1223,7 @@ async function doneSearch(ui, q, ai) {
   if (!q) { ui.q = ''; ui.res = null; ui.busy = ''; S.doneLast = null; return paintDone(ui); }
   ui.busy = ai ? 'ai' : 'lex'; paintInfo(ui);
   let res = null;
-  try { res = await api('/api/search?q=' + encodeURIComponent(q) + (ai ? '&ai=1' : '')); }
+  try { res = await api('/api/search?q=' + encodeURIComponent(q) + (ai ? '&ai=1' : ''), { timeout: ai ? 60000 : 20000 }); }
   catch (e) {
     if (my !== ui.seq) return;
     ui.err = e.message;
@@ -1076,20 +1247,39 @@ function paintDone(ui) {
   paintInfo(ui);
   const q = ui.q && ui.res ? ui.q : '';
   if (q) for (const x of ui.res.cards) if (!S.byId.has(x.id)) (S.rvExtra ||= new Map()).set(x.id, x);
-  const cards = q ? ui.res.cards.map(x => S.byId.has(x.id) ? Object.assign({}, S.byId.get(x.id), { hits: x.hits }) : x) : doneList();
+  const cards = q ? ui.res.cards.map(x => S.byId.has(x.id) ? Object.assign({}, S.byId.get(x.id), { hits: x.hits }) : x) : [...doneList(), ...(ui.older || []).filter(c => !S.byId.has(c.id))];
   const order = cards.map(c => c.id);
-  ui.list.replaceChildren(...(cards.length ? cards.map(c => doneRow(c, order, c.hits)) : [h('p', { class: 'empty-s' }, q ? (ui.res.ai ? '按意思也没找到。换个说法试试' : S.searchAI ? '没找到。按回车按意思找' : '没找到，换个说法试试') : '还没有定过的卡片。')]));
-  const projs = q ? [] : S.projects.map(p => h('div', { class: 'prow' + (p.archived ? ' arch' : '') },
-    h('span', null, p.name), h('span', { class: 'm', style: 'font-size:12px;color:var(--ink-3)' }, `待定 ${queue(p.slug).length} · 已定 ${p.answered}`),
-    h('button', { class: 'x', type: 'button', onclick: async () => { await api('/api/projects', { method: 'POST', body: { slug: p.slug, archived: !p.archived } }); await loadState(); } }, p.archived ? '恢复' : '归档')));
-  ui.projs.replaceChildren(...(projs.length ? [h('div', { class: 'projs' }, h('h3', null, '项目（做完的归档，就不再出现在顶部）'), projs)] : []));
+  const rows = [];
+  let day = '', n = 0;
+  for (const c of cards) {
+    const d = q ? '' : dayName(c.updated);
+    if (d !== day) { day = d; rows.push(h('h3', { class: 'dday' }, d)); }
+    rows.push(doneRow(c, order, c.hits)); n++;
+  }
+  ui.list.replaceChildren(...(n ? rows : [h('p', { class: 'empty-s' }, q ? (ui.res.ai ? '按意思也没找到。换个说法试试' : S.searchAI ? '没找到。按回车按意思找' : '没找到，换个说法试试') : '还没有定过的卡片。')]),
+    ...(q || ui.end || !n ? [] : [h('button', { class: 'dmore', type: 'button', onclick: () => doneMore(ui) }, '再往前 100 张')]));
+  if (q) return ui.projs.replaceChildren();
+  const take = (n, j) => { if (n === ui.askN) { ui.all = j.projects; paintDone(ui); } };  // 只认最后问的那次，先问后到的不盖掉
+  if (!ui.all) { ui.all = S.projects; const n = ui.askN = 1; api('/api/projects').then(j => take(n, j)).catch(() => {}); }
+  const flip = async p => {  // 连着点几个：各交各的，最后一个回来时再问一遍准的
+    const n = ++ui.askN; ui.fly = (ui.fly || 0) + 1;
+    try { take(n, await api('/api/projects', { method: 'POST', body: { slug: p.slug, archived: !p.archived } })); } catch (e) { toast(e.message); }
+    if (!--ui.fly) { const k = ++ui.askN; api('/api/projects').then(j => take(k, j)).catch(() => {}); }
+  };
+  const prow = p => h('div', { class: 'prow' + (p.archived ? ' arch' : '') }, h('span', null, p.name), h('span', { class: 'm' }, `待定 ${queue(p.slug).length} · 已定 ${p.answered} · ${ago(p.last)}`),
+    h('button', { class: 'x', type: 'button', onclick: () => flip(p) }, p.archived ? '恢复' : '归档'));
+  const on = ui.all.filter(p => !p.archived), off = ui.all.filter(p => p.archived);
+  const open = $('details[open]', ui.projs);
+  ui.projs.replaceChildren(h('div', { class: 'projs' }, h('h3', null, `项目 ${on.length}`), h('p', { class: 'dv-p' }, '30 天没动静的自动归档，来了新卡自动恢复。'), on.map(prow),
+    off.length ? h('details', { open: Boolean(open) }, h('summary', null, `已归档 ${off.length} 个`), off.map(prow)) : null,
+    h('p', { class: 'dv-p' }, h('a', { href: '/devices', 'data-nav': true, class: 'dv-a' }, '登录过的设备 →'))));
 }
 async function reopenCard(c) {
   try { await api('/api/cards/' + c.id + '/reopen', { method: 'POST', body: {} }); S.cur['f:' + c.project] = c.id; go('/p/' + c.project); }
   catch (e) { toast(e.message); }
 }
 
-/* ---------- 已定重看（10-21 用户定）：点开只看，不问意见；点「返修」才出意见框，提交后交回推卡的会话 ---------- */
+/* ---------- 已定重看：点开只看，不问意见；点「返修」才出意见框，提交后交回推卡的会话 ---------- */
 /* 当时选的是哪几项；返修过的卡标「原来选的」 */
 function mineOf(c) {
   const a = c.status === 'pending' ? null : c.answer;
@@ -1166,23 +1356,23 @@ function rvRefreshActs(c, ctx) {
 }
 function redoOpen(c, ctx) {
   if (isPerm(c) || c.status === 'pending') return;
-  S.note = { id: c.id, oid: '__redo', text: S.note && S.note.id === c.id ? S.note.text : '' };
+  S.note = { id: c.id, oid: '__redo', text: S.note && S.note.id === c.id ? S.note.text : ND.get(c.id) };
   rvRefreshActs(c, ctx);
 }
 function redoNoteEl(c, ctx) {
   const ta = h('textarea', { class: 'note', rows: 2, placeholder: '哪里要改？写清楚改哪、改成什么样', 'aria-label': '返修意见' });
   ta._cid = c.id;
   ta.value = S.note.text || '';
-  ta.addEventListener('input', () => { if (S.note) S.note.text = ta.value; });
+  ta.addEventListener('input', () => { if (S.note && S.note.id === c.id) S.note.text = ta.value; ND.set(c.id, ta.value); });
   const btn = h('button', { class: 'b no', type: 'button' }, '提交返修');
   const send = async () => {
     const note = ta.value.trim();
     if (!note) { ta.focus(); return; }
     if (btn.disabled) return;
-    btn.disabled = true; btn.textContent = '提交中…';
+    btn.disabled = true; btn.textContent = '提交中…'; ND.set(c.id, ta.value);
     try {
       const r = await api('/api/cards/' + c.id + '/redo', { method: 'POST', body: { note, device: device() } });
-      S.note = null;
+      if (ND.get(c.id).trim() === note || !ND.get(c.id).trim()) { ND.set(c.id, ''); if (S.note && S.note.id === c.id) S.note = null; }   // 等回执时又写的字、别的卡的框，都不动
       const where = !c.session ? '已记下（这张没绑会话，Claude 不会自动收到）' : r.listening ? '已传给 Claude' : 'Claude 下次查看时收到';
       toast([h('span', { class: 'n' }, pad(c.seq)), ` 返修 · ${where}`]);
       await loadState();
@@ -1249,7 +1439,7 @@ function phPump() {
     x.onloadend = () => {
       PH.active--; it.xhr = null;
       if (!PH.files.includes(it)) return phPump();
-      if (x.status === 401) return location.reload();
+      if (x.status === 401) return signedOut();
       let j = {}; try { j = JSON.parse(x.responseText || '{}'); } catch {}
       if (x.status === 201 && j.id) { it.fid = j.id; it.pct = 1; }
       else it.err = j.error || (x.status ? '上传失败（' + x.status + '）' : '网络断了');
@@ -1311,8 +1501,8 @@ function phPaint() {
   if (!PH.el || !main.contains(PH.el)) {
     const pick = h('input', { type: 'file', multiple: true, class: 'ph-file', onchange: e => { phAdd([...e.target.files]); e.target.value = ''; } });
     const field = (k, tag, attrs) => h(tag, { ...attrs, oninput: e => { PH[k] = e.target.value; phState(); } });
-    const ta = field('text', 'textarea', { class: 'ph-ta', rows: 7, placeholder: '客户原话 / 要做的事。微信里复制过来原样粘贴就行，不用整理。', 'aria-label': '客户原话或要做的事' });
-    const chat = field('chat', 'input', { class: 'ph-in', maxlength: 120, placeholder: '哪个群 / 哪位客户（可不填）', 'aria-label': '来自哪个群或客户' });
+    const ta = field('text', 'textarea', { class: 'ph-ta', rows: 7, placeholder: '对方原话 / 要做的事。聊天里复制过来原样粘贴就行，不用整理。', 'aria-label': '对方原话或要做的事' });
+    const chat = field('chat', 'input', { class: 'ph-in', maxlength: 120, placeholder: '哪个群 / 哪个人（可不填）', 'aria-label': '来自哪个群或哪个人' });
     const note = field('note', 'input', { class: 'ph-in', maxlength: 2000, placeholder: '给分拣台的提示，如「片三的」（可不填）', 'aria-label': '给分拣台的提示' });
     ta.value = PH.text; chat.value = PH.chat; note.value = PH.note;
     const box = h('section', { class: 'ph-box' },
@@ -1385,12 +1575,13 @@ document.addEventListener('keydown', e => {
   if (e.target.matches('input, textarea, select') || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === '?') { location.href = '/help'; return; }
   if (S.route?.type === 'review') return rvKey(e);
+  if (S.route?.type === 'batch') return baKey(e);
   if (S.route?.type === 'done' && e.key === '/') { const i = $('#main .sq'); if (i) { e.preventDefault(); i.focus(); } return; }
   const ctx = activeCtx(); if (!ctx) return;
   const c = curCard(ctx).c;
-  const dg = (e.code || '').match(/^(?:Digit|Numpad)([1-9])$/);
+  const dg = (e.code || '').match(/^(?:Digit|Numpad)([0-9])$/);
   if (dg && c) {
-    const x = (c.options || [])[+dg[1] - 1];
+    const x = (c.options || [])[(+dg[1] || 10) - 1];  // 0 是第十项
     if (x && e.shiftKey) { if (canRevise(c, x)) { e.preventDefault(); revise(c, x.id, ctx); } }
     else if (x) { e.preventDefault(); if (x.doc && docOpts(c).length) S.docCur.set(c.id, x.id); choose(c, x.id, ctx); }
   } else if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && c && docOpts(c).length > 1) {
@@ -1399,10 +1590,12 @@ document.addEventListener('keydown', e => {
     e.preventDefault(); step(ctx, e.key === 'ArrowRight' ? 1 : -1);
   } else if ((e.key === 'c' || e.key === 'C') && c && !isPerm(c)) {
     e.preventDefault(); toChat(c, ctx);
+  } else if ((e.key === 'b' || e.key === 'B') && c && batchable(c)) {
+    e.preventDefault(); go('/batch/' + c.id);
   } else if ((e.key === 'w' || e.key === 'W') && c && !isPerm(c)) {
     e.preventDefault(); freeNote(c, ctx);
   } else if ((e.key === 'z' || e.key === 'Z') && S.last) {
-    e.preventDefault(); const id = S.last; S.last = null; $('#toast').hidden = true; undo(id, ctx);
+    e.preventDefault(); const [id, key] = S.last; S.last = null; $('#toast').hidden = true; undo(id, ctx, { key });
   } else if (e.key === 'Enter' && c && c.multi) {
     const sel = S.multi.get(c.id); if (sel && sel.size) { e.preventDefault(); submit(c, [...sel], ctx); }
   } else if ((e.key === 'o' || e.key === ' ') && c && (c.media || []).length) {
@@ -1557,7 +1750,7 @@ function lbActs(c, opt) {
   const go = x => () => { closeLb(); choose(c, x.id, LB.ctx); };
   if (LB.grid) return (c.options || []).map(x => h('button', { class: 'b' + (x.media != null && x.label.length <= 2 ? ' lt' : '') + (x.style === 'good' ? ' go' : x.style === 'bad' ? ' no' : ''), type: 'button', onclick: go(x) }, x.label));
   if (opt) return [h('button', { class: 'b go', type: 'button', onclick: go(opt) }, '选 ' + opt.label),
-    canRevise(c, opt) ? h('button', { class: 'b no', type: 'button', onclick: () => { closeLb(); revise(c, opt.id, LB.ctx); } }, '选 ' + opt.label + ' · 要改…') : null];
+    canRevise(c, opt) ? h('button', { class: 'b no', type: 'button', onclick: () => { closeLb(); revise(c, opt.id, LB.ctx); } }, '选 ' + opt.label + '，再补一句') : null];
   if ((c.options || []).some(x => x.media != null)) return [];
   return (c.options || []).map(x => h('button', { class: 'b' + (x.style === 'good' ? ' go' : x.style === 'bad' ? ' no' : ''), type: 'button', onclick: go(x) }, x.label));
 }
@@ -1568,6 +1761,11 @@ function drawLb() {
   const opt = (c.options || []).find(x => x.media === LB.i);
   hideLoupe(); zoomReset(ZOOM.img);
   stage.classList.remove('zoomed');
+  // 长图（高是宽的 1.8 倍以上；12-12 课程大纲 1400×4684 缩到一屏高只剩一条、放大也看不清）：图层里按宽度排、上下滚着读
+  const tall = !LB.grid && !LB.cmp && m.kind === 'img' && m.w > 0 && m.h / m.w > 1.8;
+  stage.classList.toggle('tall', tall);
+  stage.style.setProperty('--tw', tall ? `${Math.max(m.w, 720)}px` : null);
+  stage.scrollTop = 0;
   $('#lb-t').replaceChildren(h('span', { class: 'n' }, pad(c.seq)), hl(c.title));
   $('#lb-prev').hidden = $('#lb-next').hidden = media.length < 2 || LB.grid;
   if (LB.grid) return drawLbGrid(c, media);
@@ -1590,8 +1788,7 @@ function drawLb() {
   } else {
     const img = h('img', { src: m.src, alt: m.label || '' });
     if (m.orig && m.orig !== m.src) { const hi = new Image(); hi.onload = () => { if (img.isConnected && LB.c === c) img.src = m.orig; }; hi.src = m.orig; }
-    attachLoupe(img, m);
-    attachZoom(img, stage, null);
+    if (!tall) { attachLoupe(img, m); attachZoom(img, stage, null); }
     if (!fine) img.addEventListener('click', e => {
       const r = img.getBoundingClientRect(), fx = (e.clientX - r.left) / r.width, fy = (e.clientY - r.top) / r.height;
       if (stage.classList.toggle('zoomed')) requestAnimationFrame(() => {
@@ -1601,7 +1798,8 @@ function drawLb() {
     });
     stage.replaceChildren(h('figure', { class: 'lb-fig' }, img));
   }
-  const hint = m.kind === 'img' && !LB.cmp ? (fine ? '移上去看细节，点图或滚轮原地放大，再点还原' : '点图放大，再点还原') : null;
+  const hint = m.kind === 'img' && !LB.cmp ? (tall ? (fine ? '长图：上下滚着看' : '长图：上下滑着看，点图放大，再点还原')
+    : fine ? '移上去看细节，点图或滚轮原地放大，再点还原' : '点图放大，再点还原') : null;
   foot.replaceChildren(...kids(
     h('div', { class: 'lb-meta' },
       h('span', { class: 'lb-lab' }, hl(label)),
@@ -1666,12 +1864,7 @@ $('#lb').addEventListener('click', e => {
   }, { passive: true });
 }
 
-/* ---------- 启动 ---------- */
-render();
-loadState().then(() => setConn('live')).catch(e => { $('#main').replaceChildren(h('section', { class: 'focus' }, h('div', { class: 'empty' }, h('h2', null, '载入失败'), h('p', null, e.message)))); setConn('down'); });
-pollLoop();
-
-/* ---------- 按住说话（10-21 用户定）：录音交给服务器配置的转写服务（不留录音），文字填进意见框，不自动提交 ---------- */
+/* ---------- 按住说话：录音交给服务器配置的转写服务（不留录音），文字填进意见框，不自动提交 ---------- */
 const VO = { rec: null, stream: null, chunks: [], t0: 0, timer: null, mode: '', btn: null, deliver: null, busy: false, cancel: false };
 const canVoice = () => S.voice && !!window.MediaRecorder && !!navigator.mediaDevices?.getUserMedia;
 function micBtn(deliver, title, cls) {
@@ -1767,7 +1960,7 @@ async function voSend(type) {
   const ab = new AbortController(), abT = setTimeout(() => ab.abort(), 80000);
   try {
     const r = await fetch('/api/voice', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': blob.type || 'audio/webm' }, body: blob, signal: ab.signal });
-    if (r.status === 401) { location.reload(); return; }
+    if (r.status === 401) { signedOut(); return; }
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error((j.error || '识别失败（' + r.status + '）') + (r.status === 422 && VO.mic ? `。这次录的是「${VO.mic}」，在地址栏的话筒图标里换一支` : ''));
     const t = String(j.text || '').trim();
@@ -1847,18 +2040,18 @@ function voNote(c, oid, open) {
   return t => {
     const cur = rvCard(c.id) || c;
     const mine = S.note && S.note.id === c.id;
-    const text = voText(mine ? S.note.text : '', t);
+    const text = voText(mine ? S.note.text : ND.get(c.id), t);
     const flash = () => {
       const ta = $$('textarea.note').find(x => x._cid === c.id);
       if (ta) { ta.classList.remove('flash'); void ta.offsetWidth; ta.classList.add('flash'); }
       toast('已填入意见框，看一眼再提交');
     };
     if (mine && S.note.oid === oid) {
-      S.note.text = text;
+      S.note.text = text; ND.set(c.id, text);
       const ta = $$('textarea.note').find(x => x._cid === c.id);
       if (ta) { ta.value = text; return flash(); }
     }
-    S.note = { id: c.id, text }; S.voQuiet = true;
+    S.note = { id: c.id, text }; ND.set(c.id, text); S.voQuiet = true;
     open(cur);
     if (!S.note || !S.note.oid) {  // 卡在说话时被定了 / 撤了：刚说的别丢，复制下来
       S.note = null; S.voQuiet = false;
@@ -1870,7 +2063,7 @@ function voNote(c, oid, open) {
   };
 }
 
-/* ---------- 「在对话里说」提醒（10-21 用户定）：板上点了在对话里说，那个会话 15 分钟没发消息，顶上红条 + 系统通知 ---------- */
+/* ---------- 「在对话里说」提醒：板上点了在对话里说，那个会话 15 分钟没发消息，顶上红条 + 系统通知 ---------- */
 function chatDue() {
   const now = Date.now() / 1000 - S.skew, wait = S.chatWait || 900;
   return S.cards.filter(c => {
@@ -1902,7 +2095,9 @@ setInterval(() => { if (S.loaded) renderCw(); }, 30000);
 async function cwAct(due, act) {
   try {
     await api('/api/chatwait', { method: 'POST', body: { ids: due.map(c => c.id), act } });
-    toast(act === 'done' ? '好，这几张不再提醒' : '15 分钟后再提醒');
+    const to = act === 'done' && due.find(canOpen);
+    toast(act === 'done' ? '好，这几张不再提醒' + (to ? '，正在打开会话' : '') : '15 分钟后再提醒');
+    if (to) openApp(to);
     await loadState();
   } catch (e) { toast('没记上：' + e.message); }
 }

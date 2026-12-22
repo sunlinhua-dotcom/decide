@@ -10,11 +10,9 @@
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/icon-180.png">
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@1&display=swap">
 <style>
-:root { --paper: #f6f5f1; --ink: #141414; --ink-3: #8c8981; --line: #d9d6cd; --red: #d33f2a; color-scheme: light; }
+@font-face { font-family: "Instrument Serif"; font-style: italic; font-display: swap; src: url(/fonts/instrument-italic.woff2) format("woff2"); }
+:root { --paper: #f6f5f1; --ink: #141414; --ink-3: #6c6961; --line: #d9d6cd; --red: #d33f2a; color-scheme: light; }
 * { box-sizing: border-box; }
 html, body { background: var(--paper); }
 body { margin: 0; min-height: 100dvh; display: flex; align-items: center; justify-content: center; padding: 24px 16px; color: var(--ink); font-family: "PingFang SC", "Hiragino Sans GB", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
@@ -29,7 +27,7 @@ button:disabled { opacity: .4; cursor: default; }
 </style>
 </head>
 <body>
-<form id="f" autocomplete="on">
+<form id="f" method="post" action="/login" autocomplete="on">
   <h1 class="mark">decide</h1>
   <input id="pw" name="password" type="password" autocomplete="current-password" placeholder="密码或密钥" aria-label="密码" autofocus>
   <button type="submit" id="go">进入</button>
@@ -38,16 +36,16 @@ button:disabled { opacity: .4; cursor: default; }
 <script>
 (function () {
   var f = document.getElementById('f'), pw = document.getElementById('pw'), err = document.getElementById('err'), go = document.getElementById('go');
-  function login(body) {
+  function login(body, auto) {
     err.textContent = ''; go.disabled = true;
     return fetch('/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
       .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { if (!r.ok) throw new Error(j.error || ('登录失败（' + r.status + '）')); }); })
       .then(function () { location.replace(location.pathname + location.search); })
-      .catch(function (e) { err.textContent = e.message; go.disabled = false; pw.select(); });
+      .catch(function (e) { go.disabled = false; if (auto && pw.value !== body.p) { if (/^\d{6}$/.test(pw.value)) login({ p: pw.value }, true); return; } err.textContent = e.message; if (!auto) pw.select(); });  // 自动试的那次没对、你还在往下输：密码可能不止六位，不打断
   }
-  var m = location.hash.match(/^#k=([^&]+)/);
-  if (m) { history.replaceState(null, '', location.pathname + location.search); login({ k: decodeURIComponent(m[1]) }); }
-  f.addEventListener('submit', function (e) { e.preventDefault(); if (!pw.value.trim()) { pw.focus(); return; } var v = pw.value.trim(); login({ p: v, k: v }); });
+  f.addEventListener('submit', function (e) { e.preventDefault(); if (!pw.value.trim()) { pw.focus(); return; } login({ p: pw.value, k: pw.value }); });  // 密码或密钥都认
+  var m = location.hash.match(/^#([kt])=([\w.%-]+)/), b = {};
+  if (m) { history.replaceState(null, '', location.pathname + location.search); try { b[m[1]] = decodeURIComponent(m[2]); login(b); } catch (e) { /* 链接坏了：照常输密码 */ } }
 })();
 </script>
 </body>

@@ -16,18 +16,21 @@ No framework, no build step: a Python 3 standard-library server with SQLite, a v
 
 - **Image and video review** — before / after side by side, *approve* or *redo* with a note; magnifier, lightbox, drag-to-compare.
 - **Pick one** — candidate images A / B / C / D; click the image you want, or "pick this, but change…".
+- **Say something else** — a text box sits at the bottom of every card. Type and press Enter to send *only your words*; type and then tap an option to send both; forgot something after tapping? hit "add a note" on the toast. `decide listen` / `wait` print your words first, the option second, so the agent follows what you wrote.
+- **Batch similar cards** — three or more cards from one session with the same options (say, twelve drafts: post / edit / skip) open as one list with the recommended option pre-selected. Fix the few you disagree with, submit once, undo as a whole.
+- **Works through bad connections** — the board opens from a local snapshot, updates are deltas (a new card is under 1 KB), and answers go into a local queue: tap while offline, close the tab, and they are delivered once you are back, exactly once.
 - **Text questions** — `decide q "question" "option::cost" …` renders every option as a big card; keys 1–9 answer, a recommended option is marked.
 - **`@prompt` options** — write `"A::cost::@a cat on a windowsill"` and the card goes up immediately; images are generated in the background by *your* image command and filled into the option cards as they arrive.
 - **SVG diagram cards** — attach a flow / architecture / comparison diagram with `--svg`; it renders crisp and loads in milliseconds.
 - **Dense plans become readable text** — a busy plan SVG (three or more boxed sections, 400+ characters) is split into native web text sections, each with an optional background-generated illustration; simple diagrams stay as they are. Open the original with "view original".
 - **Done cards you can click** — links on a card become buttons under the title: pass `--link "Docs::https://…"`, or just write the URL in the title, facts or SVG and it is picked up automatically. `decide q … --video clip.mp4` attaches the clip to confirm, playable right on the board. `decide link <n>` adds links to a card already on the board.
-- **Multi-select and free-form notes** — multi-select cards get checkboxes and a confirm bar; on any card press W ("write here") to answer with your own note instead of a preset option.
+- **Multi-select and free-form notes** — multi-select cards get checkboxes and a confirm bar; when every option is a picture you tick right under the picture.
 - **Layout fitted to the content** — image cards size themselves from the real aspect ratios; long option lists and short screens keep the title visible.
 - **Always-on second screen** — long polling, so new cards appear instantly; projects as tabs, a four-up grid for four projects at once, per-project windows.
 - **On your phone** — thumb-reach buttons, swipe between cards, add to home screen, log in with a password.
 - **Claude Code relay** — permission requests, `AskUserQuestion`, plan approval and Claude Desktop's "start a new session?" offers become cards too. The board races Claude's own dialog: whichever you answer first wins and the other disappears. Secrets in commands are masked on the card.
 - **"I'll say it in chat"** — dismiss a batch of cards and give feedback in the conversation instead; the agent is told not to ask again.
-- **Hand work back the other way** — an optional "派活" (intake) page: paste a client's message, attach photos, screenshots or files straight from a phone camera or album (drag-and-drop and paste on desktop), and hand it to your triage agent. See *Intake* below.
+- **Hand work back the other way** — an optional "派活" (intake) page: paste a message, attach photos, screenshots or files straight from a phone camera or album (drag-and-drop and paste on desktop), and hand it to your triage agent. See *Intake* below.
 
 ## Quick start
 
@@ -39,7 +42,7 @@ cd decide
 python3 server/decide_server.py
 ```
 
-The first start creates `data/` with a SQLite database and a random key (`data/key`), and prints a login link like `http://127.0.0.1:8796/#k=…`. Open it, or in a second terminal:
+The first start creates `data/` with a SQLite database and a random key (`data/key`), and prints a one-time login link like `http://127.0.0.1:8796/?auth=1#t=…`. Open it, or in a second terminal:
 
 ```bash
 bin/decide open                                   # opens the board, logged in
@@ -165,19 +168,23 @@ uploads each file with `POST /v1/files` (raw body, `X-Filename` header) and subm
 
 For use beyond one machine, run the server behind HTTPS. [`deploy/Caddyfile.example`](deploy/Caddyfile.example) is a complete Caddy site (automatic certificates, long-poll friendly), and [`deploy/decide.service.example`](deploy/decide.service.example) a systemd unit. Set `DECIDE_PUBLIC=https://your-domain`, `DECIDE_TRUST_PROXY=1` and a `DECIDE_PASSWORD`. A Cloudflare Tunnel in front of `127.0.0.1:8796` works the same way.
 
+Every browser that logs in gets its own random token (only a hash is stored); sign a lost phone out on `/devices`. Cookie-authenticated writes must come from the board's own pages, wrong passwords get slower instead of locking anyone out, and pages carry a strict Content-Security-Policy.
+
 The key grants full access to the board: keep it out of repositories and chat logs. Uploaded media is served with a sandboxing Content-Security-Policy, and the CLI strips scripts from SVGs before upload.
 
 ## Project layout
 
 ```text
-server/decide_server.py   HTTP API, long polling, login, static files (stdlib + SQLite)
+server/decide_server.py   HTTP API, long polling, login, static files (stdlib)
+server/store.py           SQLite: one writer, snapshot readers, per-row versions for delta sync
 bin/decide                CLI: ask / pick / q / wait / listen / resolve / chat / ls / open / doctor …
-web/app/                  the board (vanilla JS, no build step); web/public/: login page, icons
+web/app/                  the board (vanilla JS, no build step): net.js sync + offline queue, app.js cards, say.js text box, more.js batch / devices
+web/public/, web/fonts/   login page, icons, self-hosted fonts
 hooks/                    Claude Code PermissionRequest / PreToolUse hooks
 deploy/                   Caddy and systemd examples
 paihuotai/                optional dispatch desk: route305 triage CLI + Feishu/Lark bot bridge
 docs/                     DISPATCH.md (how dispatch works) · SERVICES.md (background services)
-tests/                    python3 -m unittest discover -s tests · node --test tests/*.test.mjs
+tests/                    python3 -m unittest discover -s tests · node --test tests/*.test.mjs · browser checks: see CONTRIBUTING.md
 ```
 
 The web UI is in Chinese for now — an English UI is one of the most welcome pull requests. See [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -208,18 +215,21 @@ Built by **BrightSun**, who runs a one-person studio with a crowd of AI agents a
 
 - **图片 / 视频审片**：上一版和这一版并排，点「通过」或「返修」并附意见；放大镜、大图层、拖线对比。
 - **挑图**：候选 A / B / C / D，点图即选，也可以「选这张，但要改……」。
+- **想说别的直接写**：每张卡底下常驻一个输入框。只写话按回车，只交这段话；先写话再点选项，两样一起交；点完才想起要补，提示条上点「补一句」。`decide listen` / `wait` 把你写的话放前面、点的选项放后面，AI 以话为准。
+- **同类卡一起定**：同一个会话推来三张以上选项一样的卡（比如十二条草稿：发 / 改 / 跳过），列在一页、推荐的先选好，改掉不同意的，一次交，能整批撤回。
+- **线路差也能用**：先用本机存的内容打开，之后只传变了的（一张新卡不到 1 KB）；断网时点的先记在本机，关掉页面也不丢，通了自动补交，只交一次。
 - **文字选择题**：`decide q "问题" "选项::一句代价" …` 把每个选项画成大卡片，按 1–9 直接选，标出推荐项。
 - **选项写 `@画面`，后台配图**：写 `"A::代价::@一只橘猫坐在窗台上"`，卡片立刻上板，配图用你自己的出图命令在后台出，出一张补一张。
 - **SVG 示意图卡**：用 `--svg` 附流程 / 架构 / 对比图，字清楚、秒开。
 - **密密麻麻的方案图转成网页文字**：三节以上、400 字以上的方案 SVG 自动拆成一节节网页原生文字，每节可在后台配一张图；简单的图照原样贴。「看原图」能看原图。
 - **完成卡能点开**：卡上的链接排在标题下面成按钮：写 `--link "文档::https://…"`，或者把网址写进标题、信息栏、SVG 里自动认出来。`decide q … --video 片.mp4` 附上要确认的片子，板上直接播放。`decide link <编号>` 给已上板的卡补链接。
-- **多选和自由意见**：多选卡有勾选框和确定条；任何卡按 W「在这里写意见」，不选现成选项、直接写自己的意见。
+- **多选和自由意见**：多选卡有勾选框和确定条；每个选项都是一张图时，直接在图下勾。
 - **按内容排版**：带图卡按图片真实比例算版面；选项多、屏幕矮时标题不会被盖住。
 - **副屏常开**：长轮询，新卡即时出现；项目分栏、四宫格同时看四个项目、每个项目单开一个窗口。
 - **手机上随时确认**：按钮在大拇指够得着的地方，左右滑翻卡，可添加到主屏幕，输密码登录。
 - **Claude 授权中继**：Claude Code 的授权确认、`AskUserQuestion` 提问、计划批准，以及 Claude Desktop「要不要开新会话」都会出卡。和 Claude 自己的对话框抢答，哪边先答算哪边，另一边自动消失；命令里的密钥在卡上打码。
 - **「在对话里说」**：一组卡一键清掉，改在对话里提意见，AI 不会再追问这几张。
-- **反过来派活**：可选的「派活」页，粘客户原话、手机直接拍照 / 从相册或文件加附件（电脑可拖放、粘贴截图），交给你的分拣 Agent。见下方配置说明。
+- **反过来派活**：可选的「派活」页，粘对方原话、手机直接拍照 / 从相册或文件加附件（电脑可拖放、粘贴截图），交给你的分拣 Agent。见下方配置说明。
 
 ## 快速开始
 
@@ -297,6 +307,8 @@ bin/decide ask -p demo -t "T12 杯子特写 · 手柄朝右" --before old.jpg --
 ## 部署
 
 多台设备用时把服务放在 HTTPS 后面：[`deploy/Caddyfile.example`](deploy/Caddyfile.example) 是一份完整的 Caddy 站点配置（自动证书、适配长轮询），[`deploy/decide.service.example`](deploy/decide.service.example) 是 systemd 服务。用 Cloudflare Tunnel 接 `127.0.0.1:8796` 也一样。
+
+每个登录过的浏览器各有一个随机令牌（库里只存哈希），手机丢了在 `/devices` 单独下线。带 cookie 的写请求只认板子自己的页面；密码输错只会越来越慢，不锁人；页面带严格的内容安全策略。
 
 密钥等于整块板的全部权限，别放进仓库和聊天记录。上传的媒体带沙箱 CSP 出，命令行上传 SVG 前会去掉脚本。
 
