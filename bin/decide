@@ -10,6 +10,7 @@
 """
 import argparse
 import concurrent.futures as cf
+import glob
 import json
 import os
 import re
@@ -59,7 +60,7 @@ decide —— 把要用户拍板的事推到 decide 决策板网页，等用户�
     --sub <一句话>            问题下面的补充说明
     --svg <图.svg>            附一张示意图（流程 / 架构 / 对比），可重复；SVG 秒出、字清楚，比生图快
                              字多的说明图（完成卡、方案卡：六行八十字以上、没有连线箭头）自动拆成网页文字，
-                             字号清楚；三节以上、400 字以上的再每节千问配图，小节 <g> 上写 data-pic="画面描述"
+                             字号清楚；三节以上、400 字以上的再每节配图，小节 <g> 上写 data-pic="画面描述"
                              可指定画什么；流程图照原样贴；--raw-svg 强制照原样贴图
     选项第三段带图            "A::代价::a.svg" —— 每个选项配一张小示意图
     选项第三段写「@画面」      "A::代价::@一只橘猫坐在窗台上" —— 卡片先上板，后台调你配的出图命令
@@ -104,11 +105,21 @@ decide —— 把要用户拍板的事推到 decide 决策板网页，等用户�
     只等指定卡片（派出去的执行方用）。默认等到全部定完；--any 有一张定了就返回。
     答案确定后多等 --grace 秒（默认 8）给用户撤回。退出码：0 全部定了；3 有卡片被撤销；124 超时；2 出错。
   decide resolve <编号|id> <选项> [备注…]
-    用户在对话里说了「07 返修，喷嘴太粗」时，替他在网页上记下（选项可写 通过 / 返修 / A / 第几个）。
+    用户在对话里说了「07 返修，字再大一点」时，替你在网页上记下（选项可写 通过 / 返修 / A / 第几个）。
   decide chat [编号…]
     用户在对话里直接提意见时用：不带编号 = 本会话所有待定卡；带编号 = 只清这几张。网页上随即消失，记成「在对话里说」。
   decide heard [编号…]
     用户在板上点了「在对话里说」，而他推卡之前就已经在对话里给了答案：停掉这几张的 15 分钟提醒（不带编号 = 本会话全部）。
+  decide inbox
+    取本会话已答、还没送到的答案并标记已送达，立刻返回。收到「【decide 补送】」消息时在前台跑它。
+
+补送巡检（切号 / app 重启杀掉 listen 后，答案也能送到）
+  decide relay [--dry-run]         巡检一轮：答了 2 分钟还没送到、会话开着且空闲、没人在听的，经 Claude Code
+                                   跨会话消息 socket 给会话发「【decide 补送】」，会话自己跑 decide inbox 取；
+                                   同一批最多敲 3 次、每次隔 10 分钟。会话没开着或敲不开，答了 20 分钟后写进
+                                   ~/.cache/decide/relay-stuck.json，可以接你自己的提醒脚本
+  decide relay --install | --uninstall | --status   LaunchAgent com.example.decide-relay（每 60 秒一轮）
+                                   日志 ~/Library/Logs/decide-relay.log；只补送装好之后答的卡、最多补 24 小时内的
 
 查看与管理
   decide ls [-p 项目] [-s pending|answered|cancelled|all] [--pending] [-n 条数]
@@ -116,13 +127,16 @@ decide —— 把要用户拍板的事推到 decide 决策板网页，等用户�
   decide show <id>                 整张卡片 JSON
   decide cancel <id> …             撤销还没定的卡片
   decide link <编号|id> [名称::网址 …]   已上板的卡补可点链接（不给就从卡上的 SVG 里认网址；--clear 清掉）
-  decide replan <编号|id> …        已上板的卡：字多的 SVG 说明图改成网页文字（三节以上的配千问图，--no-pics 不配）
+  decide replan <编号|id> …        已上板的卡：字多的 SVG 说明图改成网页文字（三节以上的配图，--no-pics 不配）
   decide project ls | add <slug> [名字] | rename <slug> <名字> | archive <slug> | unarchive <slug>
   decide open [项目 …]             浏览器打开（自动登录）；给多个项目就开四宫格
   decide key --copy                把密钥复制到剪贴板（手机粘贴登录用）
-  decide doctor                    检查配置、服务、上传通道
+  decide doctor                    检查配置、服务、上传通道、备份
+  decide backup                    把服务器上最新的每日快照拉一份到本机（巡检每天自动跑一次，留 30 份）
   decide hook prompt|stop          Claude Code 钩子（UserPromptSubmit / Stop）：补送已答未送的答案，
                                    待定卡没人在听时提醒挂 listen；连不上服务一律静默放行
+  decide hook wrapup               Claude 桌面 app 收尾卡钩子（PreToolUse，matcher mcp__ccd_turn__wrap_up）：
+                                   收尾卡带选项就拦下，改推 decide q；连不上服务放行
 
 配置（环境变量优先于 ~/.config/decide/config.json，见 config.example.json）
   DECIDE_BASE    决策板地址，默认 http://127.0.0.1:8796
@@ -382,7 +396,7 @@ def merge_links(*groups):
 def svg_plan(path, loose=False):
     """字多的说明图（方案图、两栏完成卡、方案确认卡）拆成结构，网页用原生文字排：整张当图片缩放时，
     1200 宽画布里 18 号字在 1280 屏上只剩 7 px、手机 5 px。
-    流程图 / 架构图这类字少、图形多的返回 None，照原样当示意图。配不配千问图另看 plan_pics。"""
+    流程图 / 架构图这类字少、图形多的返回 None，照原样当示意图。配不配图另看 plan_pics。"""
     import xml.etree.ElementTree as ET
     try:
         root = ET.parse(path).getroot()
@@ -437,14 +451,15 @@ def svg_plan(path, loose=False):
         rgb = [int(d[i:i + 2], 16) for i in (0, 2, 4)]
         return c if max(rgb) - min(rgb) > 40 else None
 
-    def join(els):
+    def join(els, starts=None):
         """一句话在图上折成几行时接回一句，网页按宽度自己折。算续行的两种：比本条缩进，
         或同一列、上一行以逗号 / 冒号收尾且挨得近（「…约 30 分钟，」「合计一小时」，「像雇了个编辑：」「你说…」）。
-        以「·」/ 编号 / 「改：」这类小标签开头、换了字色的是另一条，不接"""
+        以「·」/ 编号 / 「改：」这类小标签开头、换了字色的是另一条，不接；
+        加粗的条目名和下面缩进的说明也不接。starts 收每条是哪个元素起头的"""
         out, prev, base = [], None, min((num(e, "x") for e in els), default=0)
         for e in els:
             t = txt(e)
-            wrap = prev is not None and attr(e, "fill") == attr(prev, "fill") and not re.match(
+            wrap = prev is not None and attr(e, "fill") == attr(prev, "fill") and bold(e) == bold(prev) and not re.match(
                 f"[·•●▪◦*\\-–—]|[（(]?\\d+[.、)）]|[①-⑳]|[{cjk}]{{1,6}}[：:]", t) and (
                 num(e, "x") > base + 6 or abs(num(e, "x") - num(prev, "x")) <= 2 and re.search(r"[，、；,：:]$", out[-1])
                 and 0 < num(e, "y") - num(prev, "y") <= 1.9 * fsize(e))
@@ -455,14 +470,46 @@ def svg_plan(path, loose=False):
                 out[-1] += glue + t
             else:
                 out.append(t)
+                if starts is not None:
+                    starts.append(e)
             prev = e
         return out
 
     def section(head, body):
         t = txt(head) if head is not None else ""
-        sec = {"t": t, "lines": join(body)}
+        starts = []
+        sec = {"t": t, "lines": join(body, starts)}
         if len(t) > 80:  # 太长不像小标题：当正文第一行
             sec = {"t": "", "lines": [t] + sec["lines"]}
+            starts = [None] + starts
+        # 一节里是一条条「加粗条目名 + 下面一两行说明」（课程总大纲：一节二十多讲）：记下哪几行是条目名，
+        # 网页排成条目（宽屏分栏），不再因为行多退回整张缩小贴图
+        hb = [i for i, e in enumerate(starts) if e is not None and bold(e)]
+        if 2 <= len(hb) < len(starts):
+            # 条目上面还有小组名（「图像生成（4 讲）」）：比条目名字大，或换了字色、下面紧跟着条目名，排成小组标题。
+            # 并列时按出现顺序取（不用 set：字色是字符串，set 的顺序每个进程不同，平票会让分组忽好忽坏）
+            # 条目名的字号字色只从「后面跟着说明」的加粗行推（每组只有一条时组名和条目一样多，不能拿全部加粗行数票）
+            led = [i for i in hb if i + 1 < len(starts) and starts[i + 1] is not None and not bold(starts[i + 1])] or hb
+            sz = [fsize(starts[i]) for i in led]
+            isz = max(sz, key=sz.count)
+            fl = [attr(starts[i], "fill") for i in led]
+            ifl = max(fl, key=fl.count)
+            # 后面紧跟说明的加粗行一定是条目（组名下面接的是条目名，不是说明）
+            hg = [i for i in hb if i not in led and i + 1 in hb
+                  and (fsize(starts[i]) > isz + 0.5 or attr(starts[i], "fill") != ifl)]
+            hb = [i for i in hb if i not in hg]
+            # 真条目的说明比条目名缩进或字更小（「01　讲名」x=80、说明 x=112）；
+            # 加粗小标题下面跟同列正文的（「A 方案」+ 两行说明）照普通段落排，不排成条目格
+            fol = [(starts[i], starts[i + 1]) for i in hb if i + 1 < len(starts) and starts[i + 1] is not None
+                   and not bold(starts[i + 1])]
+            sub = sum(1 for h_, d in fol if num(d, "x") > num(h_, "x") + 4 or fsize(d) < fsize(h_) - 0.5)
+            # 至少两条、且一半以上的条目名下面要有说明（整节加粗、只有最后一行带说明的不算条目列表）
+            # 带说明的加粗行必须条条都缩进或字更小；混进一条同列同字号正文的小标题就整节照普通段落排，
+            # 不然网页分不出条目说明到哪结束，会把小标题和它的正文挂到上一条目下面
+            if len(hb) >= 2 and len(fol) >= max(2, 0.5 * len(hb)) and sub == len(fol):
+                sec["b"] = hb
+                if hg:
+                    sec["g"] = hg
         if head is not None and hue(attr(head, "fill")):
             sec["color"] = hue(attr(head, "fill"))
         return sec
@@ -559,9 +606,11 @@ def svg_plan(path, loose=False):
             plan["foot"] = join(sorted(foot, key=lambda e: (num(e, "y"), num(e, "x"))))
         else:
             plan["lines"] = join(sorted(top, key=order.get))
-    # 板子收的上限（见 decide_server.clean_plan）；超了说明不是说明卡，照原样贴图
+    # 板子收的上限（见 decide_server.clean_plan）；超了说明不是说明卡，照原样贴图。
+    # 一节原来至多 16 行，课程大纲这类长图（：一节 46 行）被退回成缩小贴图、放大也看不清，放到 80 行、全卡 240 行
     over = (len(plan["secs"]) > 12 or len(plan["lines"]) > 40 or len(plan["foot"]) > 8 or len(plan["sub"]) > 600
-            or any(len(s["lines"]) > 16 or any(len(x) > 400 for x in s["lines"]) for s in plan["secs"])
+            or sum(len(s["lines"]) for s in plan["secs"]) > 240
+            or any(len(s["lines"]) > 80 or any(len(x) > 400 for x in s["lines"]) for s in plan["secs"])
             or any(len(x) > 400 for x in plan["lines"] + plan["foot"]))
     if over or not (plan["secs"] or plan["lines"]):
         # 框里的编号列表包在只管字号字色的 <g> 里时（两栏卡），只认根上的字会把列表全挤进结尾、超上限：
@@ -702,7 +751,7 @@ DOC_EXT = (".md", ".markdown", ".txt")
 
 
 def plan_pics(plan):
-    """千问配图只给密密麻麻的（三节以上、400 字以上）；两栏完成卡、方案确认卡只换网页文字，
+    """配图只给密密麻麻的（三节以上、400 字以上）；两栏完成卡、方案确认卡只换网页文字，
     不配图：简单的不需要配图"""
     n = sum(map(len, [plan["title"], plan["sub"], *plan["lines"], *plan["foot"]]))
     n += sum(len(x["t"]) + sum(map(len, x["lines"])) for x in plan["secs"])
@@ -710,12 +759,12 @@ def plan_pics(plan):
 
 
 def plan_gen(plan, style=None):
-    """方案每一节配一张图：节名 + 第一行讲的事，千问画成扁平插画（最多 8 张）。"""
+    """方案每一节配一张图：节名 + 第一行讲的事，画成扁平插画（最多 8 张）。"""
     jobs = []
     for sec in plan["secs"][8:]:
         sec.pop("_pic", None)
     for i, sec in enumerate(plan["secs"][:8]):
-        # 千问会把引号里的话、数字原样写进画面：只留描述，引号里的原话和数字都去掉
+        # 出图模型会把引号里的话、数字原样写进画面：只留描述，引号里的原话和数字都去掉
         clean = lambda x: re.sub(r"\s+", " ", re.sub(r"[「『“\"].*?[」』”\"]|[\d.:%]+\s*(秒|帧|dB|张|处|倍)?|[A-Za-z]+", " ", x)).strip(" ：:，,；;")
         hint = "，".join(clean(x) for x in sec["lines"][:2])[:80]
         own = sec.pop("_pic", None)
@@ -1049,7 +1098,7 @@ def build_spec(a, kind):
 
 
 def rec_guard(spec, media_in, no_rec):
-    """候选 3 个以上必须标推荐，推荐的那个要写为什么（10-20：749 八张首帧没推荐、说明只写「组 a 第 1 张」，用户没法选）。"""
+    """候选 3 个以上必须标推荐，推荐的那个要写为什么。"""
     opts = spec.get("options") or []
     real = [o for o in opts if not o.get("style")]  # 通过 / 返修 / 要改 这类不算候选
     if len(real) < 3 or no_rec:
@@ -1090,6 +1139,10 @@ def cmd_push(a, kind):
                  or "Claude · " + repo_name(), "batch": a.batch or spec.get("batch", "")})
     if a.pname:
         spec["project_name"] = a.pname
+    if not spec.get("app"):
+        app = session_app(SESSION)
+        if app:
+            spec["app"] = app
     if not getattr(a, "raw_svg", False):
         for o in spec.get("options", []):
             m = o.get("media")
@@ -1139,6 +1192,9 @@ def cmd_push(a, kind):
     print(f"编号 {r['seq']:02d} · {r['url']}")
     sys.stdout.flush()
     gen = getattr(a, "_gen", {})
+    if r.get("dup"):  # 板上已有同样一张待定：服务端并进了原卡，配图之类不再重做
+        print(f"decide：板上已有同样一张待定（编号 {r['seq']:02d}），这次并进原卡，没有另起（第 {r.get('repeat', 2)} 次推）", file=sys.stderr)
+        gen, plan_jobs = {}, []
     if gen or plan_jobs:
         jobs = [{"oid": spec["options"][i]["id"], "prompt": p} for i, p in sorted(gen.items())] + plan_jobs
         start_gen(r["id"], project, jobs)
@@ -1167,15 +1223,15 @@ def default_project():
 
 # 路由题门禁：判官、执行方、出图通道、机器这类模型能自己定的题，推给用户只会让自动流程停下干等。
 # 这类在 Claude 会话里推卡直接拒，提示默认值；确实要问（花钱、推翻用户定过的、用户点名要选）加 --must-ask "理由"。
-# 只拦会话里的模型（CLAUDECODE=1），route305 / rmq 等常驻程序推的卡不受影响。
+# 只拦会话里的模型（CLAUDECODE=1），常驻程序推的卡不受影响。
 ROUTE_GATE = [
     (r"判官|谁来?看图|用谁看|谁来?判", "判官默认 Sonnet（eye 子代理）；含凭据、私人聊天的帧走 wineye 本地"),
     (r"(开不开|要不要|开还是关|是否|开启?).{0,6}去油|去油.{0,8}(开不开|要不要|开还是关)|--matte", "去油默认关（--matte off）；画面是人脸特写、用户以往要求开过的才开"),
-    (r"(spkimg|千问|qwen|本地).{0,16}配方|(用|选)哪个配方", "SPKIMG 配方默认 std，用户点名才换"),
+    (r"(本地).{0,16}配方|(用|选)哪个配方", "出图配方用默认的，用户点名才换"),
     (r"taste.{0,12}(开不开|要不要|开启|启用)|(开不开|要不要开|是否开启?).{0,8}(taste|skill)|(启用|勾选)哪些.{0,4}skill", "Taste 默认不开；出片 skill 按 VID305 路由自己挑，一句话报出来"),
     (r"谁来做|谁来执行|派给谁|交给谁|派谁|执行方|谁来办|谁来跑", "执行方按分工表自己定档，一句话报出来；只有 Astra、cc1/cc2 要先问"),
     (r"哪条通道|哪个通道|出图通道|走哪条|哪个出图|用哪个模型出图", "免费出图通道自己选（默认 OCIMG）；付费通道（302 / KIE / MJ）连同花费问一次，加 --must-ask 花钱"),
-    (r"用哪台|放哪台|哪台跑|在哪台|哪台机器|哪台出|哪台上跑", "机器按默认：重活 asus4060、ffmpeg 走 ffx、大显存推理 395"),
+    (r"用哪台|放哪台|哪台跑|在哪台|哪台机器|哪台出|哪台上跑", "机器用默认的那台，忙了自己换一台"),
     (r"搜哪些", "搜索平台自己定（默认 GitHub + X + 网页）"),
 ]
 
@@ -1248,22 +1304,116 @@ def fmt_card(c):
         return f"{head}  已撤销  {c['title']}"
     labels = "、".join(a.get("labels") or a.get("choice") or [])
     t = time.strftime("%H:%M", time.localtime(a.get("at") or c["updated"]))
-    note = ("  ｜意见：" + " / ".join(x.strip() for x in a["note"].splitlines() if x.strip())) if a.get("note") else ""
+    # 他写的话放前面、点的选项放后面：挂在推荐项上的意见近一半和选项相反，会话只看选项就会做反
+    said = " / ".join(x.strip() for x in (a.get("note") or "").splitlines() if x.strip())
+    only = (a.get("choice") or []) == ["note"] and (a.get("labels") or ["note"]) in (["写了意见"], ["note"])
+    picked = f"  ｜他写的：「{said}」" + ("" if only else f"  ｜同时点了：{labels}") if said else f"  →  {labels}"
     dev = f"{a.get('device')} · " if a.get("device") else ""
     if a.get("redo"):  # 已定历史里点了「返修」：带上原来选的，接收方才知道改的是哪一版
         p = a.get("prev") or {}
         was = "、".join(p.get("labels") or p.get("choice") or []) or ("已撤销" if a.get("prev_status") == "cancelled" else "")
-        note += f"  ｜原来选的：{was}" if was else ""
-        return f"{head}  返修  {c['title']}  →  {labels}{note}  （{dev}{t}）"
-    return f"{head}  已定  {c['title']}  →  {labels}{note}  （{dev}{t}）"
+        was = f"  ｜原来选的：{was}" if was else ""
+        return f"{head}  返修  {c['title']}{picked}{was}  （{dev}{t}）"
+    return f"{head}  已定  {c['title']}{picked}  （{dev}{t}）"
+
+
+def said_note(cards):
+    """他写了话的，提醒收答案的会话以话为准"""
+    if any(((x.get("answer") or {}).get("note") or "").strip() and "chat" not in ((x.get("answer") or {}).get("choice") or []) for x in cards):
+        return ["有他写的话：以话为准，逐条照做；和点的选项对不上时按话来，别按选项做。"]
+    return []
+
+
+# ---------------- 「在对话里说」跳到那个会话 ----------------
+# 卡上带桌面 app 会话的深链接（app.url）。板开在这台 Mac 上，网页当场打开；在 Windows 副屏 / 手机上点的，
+# 网页打不开 Mac 的 app，由收答案的 listen / wait 切过去；它们断了由每分钟一次的 relay 兜底。
+APP_LINK = "claude://claude.ai/epitaxy/"
+LOCAL_RE = re.compile(r"local_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+JUMP_FRESH = 120           # 点了多少秒之内才切：晚了用户多半在忙别的，窗口突然跳走更烦
+JUMPED = os.path.join(LOCK_DIR, "jumped.json")  # 最近一次切过的是几点的点击（服务端时钟）：listen / wait / 钩子 / 巡检共用
+
+
+def session_app(sess):
+    """会话在桌面 app 里的深链接 {url, t}；不是桌面 app 的会话、不在 Mac 上，返回 None。"""
+    import glob
+    if sys.platform != "darwin" or not sess:
+        return None
+    best = {}
+    for f in glob.glob(os.path.join(SESS_DIR, "*.json")):
+        d = read_json(f, None)
+        if isinstance(d, dict) and d.get("sessionId") == sess and LOCAL_RE.fullmatch(str(d.get("hostSessionId") or "")):
+            at = d.get("updatedAt") if isinstance(d.get("updatedAt"), (int, float)) else 0
+            if not best or at > best["at"]:
+                best = {"at": at, "id": d["hostSessionId"], "t": d.get("name")}
+    if not best and sess == os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        # 派出去的执行方（claude -p）自己没登记，环境里带的是派活那个会话：跳到派活的会话正合适
+        lid = os.environ.get("CLAUDE_CODE_HOST_SESSION_ID") or ""
+        if LOCAL_RE.fullmatch(lid):
+            best = {"id": lid, "t": ""}
+    if not best:
+        return None
+    return {"url": APP_LINK + best["id"], "t": (best["t"] if isinstance(best["t"], str) else "").strip()[:80]}
+
+
+def chat_clicks(cards):
+    """板上点了「在对话里说」的：[(点击时间, 答案, 卡)]。/api/undelivered 的条目把答案字段摊平在卡上。
+    acked 的不算：Claude 在对话里用 decide chat 清的（用户就在那儿），或别的监听已经收走、切过了。"""
+    out = [((x.get("answer") or x).get("at"), x.get("answer") or x, x) for x in cards if not x.get("acked")]
+    return [t for t in out if t[1].get("chat") is True and isinstance(t[0], (int, float))]
+
+
+def jump_target(cards, now=None, last=0):
+    """这批答案里最近一张「在对话里说」要切到哪：(链接, 点击时间)。网页已经自己打开的、点了超过 2 分钟的不切。
+    last 是最近一次切过的点击时间：同一次点击不切两遍，更早的点击也作废——先后点了两个会话，切到后点的那个，不能再跳回去。"""
+    now = time.time() if now is None else now
+    last = max([last] + [at for at, a, _ in chat_clicks(cards) if a.get("opened")])
+    got = [(at, x) for at, a, x in chat_clicks(cards) if at > last and -60 < now - at < JUMP_FRESH]  # 两台机器的钟允许差一点
+    for at, x in sorted(got, key=lambda g: -g[0]):
+        url = (x.get("app") or session_app(x.get("session")) or {}).get("url") or ""
+        if url.startswith(APP_LINK) and LOCAL_RE.fullmatch(url[len(APP_LINK):]):
+            return url, at
+    return None
+
+
+def jump_to_chat(cards):
+    """把这台 Mac 上的 Claude 切到推卡的会话。切不了不影响收答案。返回切到的链接。"""
+    if sys.platform != "darwin" or os.environ.get("DECIDE_NO_JUMP") or not chat_clicks(cards):
+        return None
+    import fcntl
+    try:
+        os.makedirs(os.path.dirname(JUMPED), exist_ok=True)
+        with open(JUMPED + ".lock", "w") as lk:  # 几个会话的 listen 和巡检可能同时来
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            last = read_json(JUMPED, 0)
+            last = last if isinstance(last, (int, float)) and last < time.time() + 60 else 0
+            page = max([at for at, a, _ in chat_clicks(cards) if a.get("opened")], default=0)
+            if page > last:  # 网页自己打开过更晚点的那个会话：记下来，早点的以后也不切
+                last = page
+                write_json(JUMPED, last)
+            t = jump_target(cards, last=last)
+            if not t:
+                return None
+            r = subprocess.run(["/usr/bin/open", t[0]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=10)
+            if r.returncode != 0:
+                return None
+            write_json(JUMPED, t[1])
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return t[0]
+
+
+def ack(c, cards, timeout):
+    """告诉服务端这几张送到了。带上收到的是哪一次答案：这会儿他撤回重选了，新的那次还得再送"""
+    return http(c, "POST", "/api/ack", {"ids": [x["id"] for x in cards], "at": {x["id"]: x["answer"]["at"] for x in cards if (x.get("answer") or {}).get("at")}}, timeout=timeout)
 
 
 def wait_ids(c, ids, any_mode, timeout, grace, as_json):
     deadline = time.time() + timeout
-    ver, graced, fails = 0, False, 0
+    ver, graced, fails, hold = 0, False, 0, ""
     while True:
         try:
-            j = http(c, "GET", "/api/cards?limit=500&watch=1&ids=" + ",".join(ids), timeout=30)
+            j = http(c, "GET", "/api/cards?limit=500&watch=1&ids=" + ",".join(ids) + hold, timeout=75)
             fails = 0
         except (ApiError, OSError) as e:
             fails += 1
@@ -1280,6 +1430,7 @@ def wait_ids(c, ids, any_mode, timeout, grace, as_json):
             die("没有这些卡片：" + " ".join(missing))
         done = [got[i] for i in ids if got[i]["status"] != "pending"]
         ready = bool(done) if any_mode else len(done) == len(ids)
+        jump_to_chat(done)  # 点了「在对话里说」：答案一出来就切过去，不等撤回时间，也不等别的卡答完（切过的不再切）
         if ready and (graced or grace <= 0):
             cards = [got[i] for i in ids]
             if as_json:
@@ -1291,13 +1442,16 @@ def wait_ids(c, ids, any_mode, timeout, grace, as_json):
             else:
                 for x in cards:
                     print(fmt_card(x))
+                for line in said_note(cards):
+                    print(line)
+            sys.stdout.flush()
             try:
-                http(c, "POST", "/api/ack", {"ids": [x["id"] for x in cards]}, timeout=20)
+                ack(c, cards, 20)
             except (ApiError, OSError):
                 pass
             return 3 if any(x["status"] == "cancelled" for x in cards) else 0
         if ready:
-            graced = True
+            graced, hold = True, ""
             time.sleep(grace)
             continue
         graced = False
@@ -1307,8 +1461,12 @@ def wait_ids(c, ids, any_mode, timeout, grace, as_json):
                 print(fmt_card(x))
             print(f"decide：等了 {timeout} 秒还没定完", file=sys.stderr)
             return 124
+        secs = int(min(50, max(1, rem)))
+        if "ver" in j:  # 新服务端：只等这几张，板上别的卡有动静不会把它吵醒
+            hold = f"&since={j['ver']}&timeout={secs}"
+            continue
         try:
-            ver = http(c, "GET", f"/api/poll?since={ver}&timeout={int(min(50, max(1, rem)))}", timeout=70)["ver"]
+            ver = http(c, "GET", f"/api/poll?since={ver}&timeout={secs}", timeout=70)["ver"]
         except (ApiError, OSError):
             time.sleep(3)
 
@@ -1363,17 +1521,20 @@ def cmd_listen(a):
                 continue
             if not got:
                 continue
+            jump_to_chat(got)  # 先切会话，再等撤回时间
             if a.grace > 0:
                 time.sleep(a.grace)
                 got = http(c, "GET", f"/api/listen?session={SESSION}&timeout=1", timeout=30)["cards"]
                 if not got:
                     continue
+                jump_to_chat(got)  # 等撤回的这几秒里又点的
             print(f"用户在 decide 上定了 {len(got)} 张：")
             for x in got:
                 print("  " + fmt_card(x))
-            for line in chat_notes(got):
+            for line in said_note(got) + chat_notes(got):
                 print(line)
-            http(c, "POST", "/api/ack", {"ids": [x["id"] for x in got]}, timeout=20)
+            sys.stdout.flush()
+            ack(c, got, 20)
             print("（处理完记得重新挂 decide listen）")
             return 0
         print(pending_note(c, f"监听到期（{a.timeout // 3600} 小时）" if a.timeout >= 3600 else "监听到期"))
@@ -1388,6 +1549,22 @@ def cmd_listen(a):
 
 def session_state(c, sess, timeout):
     return http(c, "GET", "/api/session?session=" + urllib.parse.quote(sess), timeout=timeout)
+
+
+def hook_state(c, sess, said, timeout):
+    """钩子用，一趟办完：said = 用户在这个会话里说话了（板上「在对话里说」的卡停表），再带回本会话的待定 / 未送达。
+    服务端还是旧版（没有 /api/hook）就退回两趟的老办法。"""
+    try:
+        return http(c, "POST", "/api/hook", {"session": sess, "said": said}, timeout=timeout)
+    except ApiError as e:
+        if e.code != 404:
+            raise
+    if said:
+        try:
+            http(c, "POST", "/api/heard", {"session": sess}, timeout=2)
+        except Exception:  # noqa: BLE001
+            pass
+    return session_state(c, sess, timeout)
 
 
 def pending_note(c, why):
@@ -1419,7 +1596,7 @@ def chat_notes(cards):
 
 def answers_text(cards, why):
     lines = [f"用户在 decide 上已经定了 {len(cards)} 张（{why}）："] + ["  " + fmt_card(x) for x in cards]
-    lines += chat_notes(cards)
+    lines += said_note(cards) + chat_notes(cards)
     lines.append("按这些答案接着做，不要再说「在等用户在 decide 上定」。")
     return "\n".join(lines)
 
@@ -1444,15 +1621,47 @@ def local_listening(sess):
         return False
 
 
+def hook_wrapup(data):
+    """桌面 app 的收尾卡（mcp__ccd_turn__wrap_up）带 ask / actions 时拦下，改推 decide。
+    收尾卡的选项按钮只在桌面 app 里，副屏和手机上看不到，答案也不进 decide。只写 recap 的收尾卡照常放行；
+    decide 没配置或连不上就放行，不因为 decide 的问题卡住会话。"""
+    inp = data.get("tool_input") or {}
+    ask = str(inp.get("ask") or "").strip()
+    acts = [str((x or {}).get("label") or "").strip() for x in (inp.get("actions") or []) if isinstance(x, dict)]
+    acts = [x for x in acts if x]
+    if not ask and not acts:
+        return 0
+    c = hook_conf()
+    if not c:
+        return 0
+    try:
+        http(c, "GET", "/api/health", timeout=3)
+    except Exception:  # noqa: BLE001
+        return 0
+    import shlex
+    cmd = "decide q " + " ".join(shlex.quote(x) for x in [ask or "下一步？"] + (acts or ["好::按你说的做", "要改::写清哪里要改"]))
+    reason = ("收尾卡带选项不会进 decide：用户在副屏 / 手机上看不到，答案也回不到 decide。\n"
+              "1. 路由题（判官、执行方、通道、机器、实现细节、范围内可逆的下一步）别问，自己定，在 recap 里一句话说明选了什么。\n"
+              f"2. 真要用户定的，推 decide：`{cmd} --rec 1`（选项可写成「标签::一句代价」，推荐项用 --rec 标），"
+              "再用后台命令挂 `decide wait <id>` 或 `decide listen`。\n"
+              "3. 然后重新调用收尾卡，只写 recap、不带 ask / actions，recap 里写一句「副屏上有 1 道题（编号 N）」。")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                             "permissionDecisionReason": reason}}, ensure_ascii=False))
+    return 0
+
+
 def cmd_hook(a):
     """Claude Code / Antigravity 钩子。会话常说「在等你在 decide 上定」，其实用户早答了：监听死了或没重挂。
     prompt：用户发消息或模型调用前，把已答但没送到本会话的答案塞进上下文。
     stop：本轮要结束时，有答案没送到就拦下补送；有待定卡却没有 listen / wait 在听，就拦下提醒挂监听。
+    wrapup：桌面 app 收尾卡带选项时拦下，改推 decide（见 hook_wrapup）。
     任何错误一律静默放行（退出 0；Antigravity 下输出空 JSON 对象 {}）。"""
     try:
         data = json.load(sys.stdin)
     except ValueError:
         return 0
+    if a.event == "wrapup":
+        return hook_wrapup(data if isinstance(data, dict) else {})
     is_agy = isinstance(data, dict) and "conversationId" in data
     empty = lambda: (print("{}"), 0)[1] if is_agy else 0
     if a.event == "stop" and (data.get("stop_hook_active")
@@ -1463,13 +1672,11 @@ def cmd_hook(a):
     c = hook_conf()
     if not sess or not c:
         return empty()
-    if a.event == "prompt" and (not is_agy or data.get("invocationNum", 1) <= 1):
-        try:  # 用户在对话里说话了：板上「在对话里说」的卡停表，不再提醒
-            http(c, "POST", "/api/heard", {"session": sess}, timeout=2)
-        except Exception:  # noqa: BLE001
-            pass
+    relay_ring = is_relay_ring(str(data.get("prompt") or ""))  # 补送巡检敲的门，不是用户在说话
+    # 用户在对话里说话了：板上「在对话里说」的卡停表，不再提醒
+    said = a.event == "prompt" and not relay_ring and (not is_agy or data.get("invocationNum", 1) <= 1)
     try:
-        st = session_state(c, sess, 3)
+        st = hook_state(c, sess, said, 3)
         if a.event == "stop" and not st["listening"] and any(not x["watched"] for x in st["pending"]):
             time.sleep(1.5)  # 刚在后台挂的 listen 可能还没连上，再看一眼
             st = session_state(c, sess, 3)
@@ -1479,19 +1686,25 @@ def cmd_hook(a):
     # 监听在跑、答案刚出来（30 秒内）的，交给监听送，免得送两遍
     give = [x for x in st["unacked"]
             if not (listening and st["now"] - ((x.get("answer") or {}).get("at") or x["updated"]) < 30)]
-    if give:
-        try:
-            http(c, "POST", "/api/ack", {"ids": [x["id"] for x in give]}, timeout=3)
-        except Exception:  # noqa: BLE001
-            pass
+    def tell(obj):
+        """先把答案真写出去，再告诉服务端送到了：写到一半被掐掉的，下次还会再送"""
+        print(json.dumps(obj, ensure_ascii=False))
+        sys.stdout.flush()
+        if give:
+            try:
+                ack(c, give, 3)
+            except Exception:  # noqa: BLE001
+                pass
+        return 0
     if a.event == "prompt":
         if give:
             txt = answers_text(give, "监听没送到，钩子补送")
             out = ({"injectSteps": [{"systemMessage": {"systemMessage": txt}}]} if is_agy
                    else {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": txt}})
-            print(json.dumps(out, ensure_ascii=False))
-            return 0
+            return tell(out)
         return empty()
+    if give:
+        jump_to_chat(give)
     msgs = [answers_text(give, "监听没送到，钩子补送")] if give else []
     lone = [] if listening else [x for x in st["pending"] if not x["watched"]]
     if lone:
@@ -1499,10 +1712,454 @@ def cmd_hook(a):
         msgs.append(f"本会话还有 {len(lone)} 张 decide 待定卡（编号 {seqs}）没有 listen / wait 在听，用户点了也送不回来。"
                     "用后台命令挂 `decide listen` 后再结束本轮；不再需要的卡用 `decide cancel <id>` 撤掉。")
     if msgs:
-        print(json.dumps({"decision": "continue" if is_agy else "block", "reason": "\n\n".join(msgs)},
-                         ensure_ascii=False))
-        return 0
+        return tell({"decision": "continue" if is_agy else "block", "reason": "\n\n".join(msgs)})
     return empty()
+
+
+# ---------------- 补送巡检 ----------------
+# 切号 / app 重启会停掉会话的后台 decide listen。之后用户在板上答的卡停在服务端没人收：钩子只在用户打字或回合结束时补送，
+# 会话空闲就一直卡着。巡检由 LaunchAgent 每分钟跑一次：答了超过 2 分钟还没送到、
+# 会话开着且空闲、没有 listen / wait 在等的，经 Claude Code 的跨会话消息 socket 敲一下门（官方支持脚本往会话 socket 发消息，
+# 空闲会话会开新一轮），让会话自己跑 decide inbox 从服务端取答案，取到即 ack。敲三次还没人收、或会话一直没开着，
+# 写进 relay-stuck.json，可以接你自己的提醒脚本。
+RELAY_LABEL = "com.example.decide-relay"
+RELAY_SIGN = f"（本机 LaunchAgent {RELAY_LABEL} 发出；答案以 decide 服务端为准，decide inbox 取的就是服务端的记录。）"
+RELAY_STATE = os.path.join(LOCK_DIR, "relay.json")
+RELAY_STUCK = os.path.join(LOCK_DIR, "relay-stuck.json")
+RELAY_LOG = os.path.expanduser("~/Library/Logs/decide-relay.log")
+SESS_DIR = os.path.expanduser("~/.claude/sessions")
+RELAY_AGE = 120            # 答了多少秒还没送到才敲门：先让 listen / 钩子送
+RELAY_RETRY = 600          # 同一批卡两次敲门至少隔多久
+RELAY_RINGS = 3            # 敲几次还没人收就算送不进去
+RELAY_STUCK_AFTER = 1200   # 答了这么久还送不进去，才交给催办脚本提醒用户
+RELAY_MAX_AGE = 86400      # 更早的答案不再补送：会话早就往下走了
+
+
+def cmd_inbox(a):
+    """补送巡检敲门后，会话跑这个取答案：本会话已答未送的卡打印出来并标记已送达，立刻返回、不等。"""
+    c = conf()
+    if not SESSION:
+        die("没有会话 id：设 DECIDE_SESSION 或在 Claude Code 里跑")
+    st = session_state(c, SESSION, 20)
+    got = st["unacked"]
+    if got:
+        print(f"用户在 decide 上定了 {len(got)} 张：")
+        for x in got:
+            print("  " + fmt_card(x))
+        for line in said_note(got) + chat_notes(got):
+            print(line)
+        print("按这些答案接着做。")
+        sys.stdout.flush()  # 答案先确实写出去再标记送达
+        ack(c, got, 20)
+    else:
+        print("decide：本会话没有待送的答案（可能已经被 listen 或钩子送过了，看上下文）。")
+    lone = [] if st["listening"] else [x for x in st["pending"] if not x["watched"]]
+    if lone:
+        seqs = "、".join(f"{x['seq']:02d}" for x in lone)
+        print(f"本会话还有 {len(lone)} 张待定（编号 {seqs}）没人在听：用后台命令重挂 decide listen。")
+    return 0
+
+
+def live_sessions():
+    """本机开着的 Claude Code 会话：~/.claude/sessions/<pid>.json 里登记、进程还在、收件 socket 还在的。按 sessionId 索引。"""
+    import glob
+    import stat
+    ents = []
+    for f in glob.glob(os.path.join(SESS_DIR, "*.json")):
+        try:
+            with open(f) as fh:
+                d = json.load(fh)
+            pid, sid, sock = d.get("pid"), d.get("sessionId"), d.get("messagingSocketPath")
+            if not (isinstance(pid, int) and 0 < pid < 2 ** 31 and isinstance(sid, str) and sid
+                    and isinstance(sock, str) and sock and isinstance(d.get("status"), str)):
+                continue
+            if not isinstance(d.get("updatedAt"), (int, float)):
+                d["updatedAt"] = 0
+            try:
+                os.kill(pid, 0)
+            except PermissionError:
+                pass
+            if not stat.S_ISSOCK(os.stat(sock).st_mode):
+                continue
+        except (OSError, ValueError, AttributeError, TypeError, OverflowError, RecursionError):
+            continue
+        d["_file"] = f
+        ents.append(d)
+    # pid 可能被别的进程复用、socket 文件可能是崩掉的会话留下的：登记里的启动时间要和 ps 看到的一致。逐条核对完再去重
+    starts = proc_starts(sorted({d["pid"] for d in ents if isinstance(d.get("procStart"), str)}))
+    out = {}
+    for d in ents:
+        if starts is not None and isinstance(d.get("procStart"), str) and " ".join(d["procStart"].split()) != starts.get(d["pid"]):
+            continue
+        prev = out.get(d["sessionId"])
+        if prev is None or d["updatedAt"] > prev["updatedAt"]:
+            out[d["sessionId"]] = d
+    return out
+
+
+def proc_starts(pids):
+    """pid -> 启动时间（ps lstart，UTC，与 Claude Code 登记的 procStart 同一写法）；ps 跑不了返回 None（不核对）。"""
+    if not pids:
+        return {}
+    try:
+        r = subprocess.run(["ps", "-o", "pid=,lstart=", "-p", ",".join(str(x) for x in pids)],
+                           capture_output=True, text=True, timeout=10, env=dict(os.environ, TZ="UTC", LC_ALL="C"))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = {}
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            out[int(parts[0])] = " ".join(parts[1].split())
+    if r.returncode != 0 and not out:  # 有的 pid 已退出时 ps 也返回 1，但会照常列出还在的；一条都没有才算 ps 本身出错
+        return None
+    return out
+
+
+def is_relay_ring(text):
+    """收件 socket 送来的门铃（relay_text 的格式）；只引用了开头标记的用户原话不算。"""
+    i = text.find("【decide 补送】")
+    return 0 <= i < 200 and text.rstrip().endswith(RELAY_SIGN)
+
+
+def relay_text(cards):
+    seqs = "、".join(f"{x['seq']:02d}" for x in cards[:6]) + ("等" if len(cards) > 6 else "")
+    titles = "；".join("「" + (x.get("title") or "")[:24] + "」" for x in cards[:3])
+    return (f"【decide 补送】用户在 decide 上已经答了本会话推的 {len(cards)} 张卡（编号 {seqs}：{titles}），"
+            "但本会话的 decide listen 已经断了（多半是切换账号或 app 重启时后台命令被停掉），答案没送到。\n"
+            "请在前台跑 `decide inbox` 取答案（立刻返回，取到即标记已送达），按答案接着做；"
+            "上下文里如果已经有同一批答案（例如「钩子补送」），直接照做，不用再取。\n"
+            + RELAY_SIGN)
+
+
+def ring_key(c):
+    """敲门记录的键：卡 id + 这次答案的时间。撤回后重答是新答案，不继承上一次的冷却和次数。"""
+    return f"{c['id']}@{int(float(c.get('at') or 0))}"
+
+
+def relay_plan(now, cards, listening, live, state):
+    """纯函数：决定这一轮给哪些会话敲门、哪些卡算送不进去。
+    cards 来自 /api/undelivered；live 是 live_sessions()；state 是上一轮存下的 {"since", "rung": {ring_key: [敲门时刻…]}}。
+    返回 (rings: [(session, 登记信息, [卡…])], stuck: [卡 + why], 新 state)。"""
+    since = float(state.get("since") or now)
+    rung_old = state.get("rung") or {}
+    groups, keep = {}, set()
+    for c in cards:
+        at = float(c.get("at") or 0)
+        if at < since or now - at > RELAY_MAX_AGE or not c.get("session"):
+            continue
+        keep.add(ring_key(c))  # 还没送到就留着敲门记录，哪怕这一轮有 wait 盯着
+        ch = c.get("choice") or []
+        if c.get("watched") or (ch and all(x == "chat" for x in ch)):  # 选了「在对话里说」：等他在对话里说，钩子会一起送
+            continue
+        if now - at >= RELAY_AGE:
+            groups.setdefault(c["session"], []).append(c)
+    rung = {k: list(v) for k, v in rung_old.items() if k in keep}  # 送到了、过期了的不再记
+    rings, stuck = [], []
+
+    def give_up(c, why):  # 逐卡算：答了满 20 分钟才交给催办，各自记各自的时间
+        if now - float(c["at"]) >= RELAY_STUCK_AFTER:
+            stuck.append({"id": c["id"], "seq": c["seq"], "title": c.get("title", ""), "project": c.get("project", ""),
+                          "session": c["session"], "why": why, "since": int(float(c["at"]) * 1000)})
+    for sess, cs in groups.items():
+        if listening.get(sess):
+            continue
+        ent = live.get(sess)
+        if ent is None:
+            for c in cs:
+                give_up(c, "会话没开着")
+            continue
+        due = []
+        for c in cs:  # 敲满三次的卡单独交给催办，不再跟着新卡一起敲
+            n = len(rung.get(ring_key(c), []))
+            if n >= RELAY_RINGS:
+                give_up(c, f"敲了 {n} 次门没人收（会话可能拒收外部消息）")
+            else:
+                due.append(c)
+        if ent.get("status") != "idle":  # 忙着的会话回合结束时 Stop 钩子会补送
+            continue
+        # 逐卡看冷却：没敲过的、或上次敲门满 10 分钟的才敲、才计次；冷却中的旧卡不被新卡带着耗掉次数
+        due = [c for c in due if not rung.get(ring_key(c)) or now - rung[ring_key(c)][-1] >= RELAY_RETRY]
+        if due:
+            rings.append((sess, ent, due))
+    return rings, stuck, {"since": since, "rung": rung}
+
+
+def ring(sock, text):
+    """往会话的收件 socket 发一行消息。按官方说明，macOS 上脚本可以不带 auth 行；对端读完一行就收下。"""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(3)
+    try:
+        s.connect(sock)
+        s.sendall((json.dumps({"type": "user", "message": {"role": "user", "content": text}},
+                              ensure_ascii=False) + "\n").encode())
+        s.shutdown(socket.SHUT_WR)  # 协议没有回包；已写进内核缓冲的行在关掉后对端照样读得到
+    finally:
+        s.close()
+
+
+def relay_log(msg):
+    try:
+        with open(RELAY_LOG, "a") as f:
+            f.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + msg + "\n")
+    except OSError:
+        pass
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return default
+
+
+def relay_state_ok(st):
+    """巡检状态文件的形状：since 是正数，rung 是 {键: [时刻…]}。"""
+    import math
+    num = lambda t: isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) and t > 0
+    if not isinstance(st, dict) or not num(st.get("since")) or not isinstance(st.get("rung", {}), dict):
+        return False
+    return all(isinstance(v, list) and all(num(t) for t in v) for v in st.get("rung", {}).values())
+
+
+def write_json(path, obj):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+BACKUP_TO = os.path.expanduser(os.environ.get("DECIDE_BACKUP_PULL", ""))  # 每日快照拉到本机哪个目录；不设就不拉
+BACKUP_KEEP = 30
+
+
+def my_backups():
+    """只认自动拉回来的（decide-八位日期.db.gz），手工留的别的名字不算、也不清"""
+    if not BACKUP_TO:
+        return []
+    return sorted(p for p in glob.glob(os.path.join(BACKUP_TO, "decide-*.db.gz")) if re.fullmatch(r"decide-\d{8}\.db\.gz", os.path.basename(p)))
+
+
+def cmd_backup(a):
+    """把服务器上最新的每日快照拉一份到本机：服务器那块盘坏了，决定记录还在。巡检每天自动跑一次。"""
+    import sqlite3
+    import zlib
+    try:
+        return pull_backup(conf())
+    except (OSError, EOFError, zlib.error, subprocess.SubprocessError, sqlite3.Error) as e:
+        die(f"拉备份没成：{e}")
+
+
+def pull_backup(c):
+    import gzip
+    import sqlite3
+    if not BACKUP_TO:
+        die("先设环境变量 DECIDE_BACKUP_PULL=<本机目录>")
+    if not os.path.ismount(backup_disk()):
+        die(f"{backup_disk()} 没挂上，不拉（免得写到系统盘里还以为存好了）")
+    host, where = c.get("ssh") or "", "decide-backups/daily"
+    if not host or host == "local":
+        die("没配 ssh，不知道去哪拉备份")
+    ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host]
+    r = subprocess.run(ssh + [f"ls -1 {where} | grep -E '^decide-[0-9]+\\.db\\.gz$' | sort | tail -1"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    name = r.stdout.strip()
+    if not re.fullmatch(r"decide-\d{8}\.db\.gz", name):
+        die(f"服务器上没找到每日快照：{r.stderr.strip()[:200]}")
+    os.makedirs(BACKUP_TO, mode=0o700, exist_ok=True)
+    dst, tmp = os.path.join(BACKUP_TO, name), os.path.join(BACKUP_TO, f".{name}.{os.getpid()}")
+    try:
+        with open(tmp, "wb") as f:
+            os.chmod(tmp, 0o600)
+            subprocess.run(ssh + [f"cat {where}/{name}"], stdout=f, timeout=300, check=True, stdin=subprocess.DEVNULL)
+        with tempfile.NamedTemporaryFile(suffix=".db") as raw:  # 真打开数一遍，别存一份坏的
+            with gzip.open(tmp) as z:
+                shutil.copyfileobj(z, raw)
+            raw.flush()
+            d = sqlite3.connect(raw.name)
+            ok, n = d.execute("PRAGMA integrity_check").fetchone()[0], d.execute("SELECT COUNT(*) FROM cards").fetchone()[0]
+            d.close()
+        if ok != "ok" or not n:
+            die(f"拉回来的快照是坏的：{ok}，{n} 张卡")
+        os.replace(tmp, dst)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    for p in my_backups()[:-BACKUP_KEEP]:
+        os.unlink(p)
+    print(f"已拉回 {dst}（{n} 张卡，{os.path.getsize(dst) / 1e6:.1f} MB）")
+    return 0
+
+
+def backup_disk():
+    return "/".join(BACKUP_TO.split("/")[:3]) if BACKUP_TO.startswith("/Volumes/") else "/"
+
+
+def backup_due(now):
+    """本机还没有今天的快照就去拉；没拉成隔三小时再试，别每分钟都去"""
+    if not BACKUP_TO:
+        return False
+    disk = backup_disk()
+    if not os.path.ismount(disk):  # 外置盘没插
+        return False
+    mark, got = os.path.join(BACKUP_TO, ".tried"), my_backups()
+    if got and os.path.basename(got[-1])[7:15] >= time.strftime("%Y%m%d", time.localtime(now - 1800)):
+        return False
+    if os.path.exists(mark) and now - os.path.getmtime(mark) < 3 * 3600:
+        return False
+    os.makedirs(BACKUP_TO, mode=0o700, exist_ok=True)
+    with open(mark, "w"):
+        pass
+    return True
+
+
+def relay_plist():
+    py = shutil.which("python3") or sys.executable
+    me = os.path.expanduser("~/.local/bin/decide")
+    if not os.path.exists(me):
+        me = os.path.realpath(__file__)
+    esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;")
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{RELAY_LABEL}</string>
+  <key>ProgramArguments</key><array><string>{esc(py)}</string><string>{esc(me)}</string><string>relay</string></array>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardErrorPath</key><string>{esc(os.path.expanduser('~/Library/Logs/decide-relay.err.log'))}</string>
+</dict></plist>
+"""
+
+
+def relay_service(a):
+    plist = os.path.expanduser(f"~/Library/LaunchAgents/{RELAY_LABEL}.plist")
+    dom = f"gui/{os.getuid()}"
+    if a.status:
+        r = subprocess.run(["launchctl", "print", f"{dom}/{RELAY_LABEL}"], capture_output=True, text=True)
+        print("LaunchAgent：" + ("已加载" if r.returncode == 0 else "没加载") + f"（{plist}）")
+        stuck = read_json(RELAY_STUCK, [])
+        stuck = [x for x in stuck if isinstance(x, dict) and isinstance(x.get("seq"), int)] if isinstance(stuck, list) else []
+        print(f"送不进去、等催办提醒的：{len(stuck)} 张" + ("（" + "、".join(f"{x['seq']:02d} {x.get('why', '')}" for x in stuck[:5]) + "）" if stuck else ""))
+        try:
+            with open(RELAY_LOG) as f:
+                print("最近记录：\n" + "".join(f.readlines()[-8:]).rstrip())
+        except OSError:
+            print("还没有记录")
+        return 0
+    loaded = lambda: subprocess.run(["launchctl", "print", f"{dom}/{RELAY_LABEL}"], capture_output=True).returncode == 0
+    if a.uninstall:
+        subprocess.run(["launchctl", "bootout", f"{dom}/{RELAY_LABEL}"], capture_output=True)
+        if loaded():  # 先确认停了再清基线：没停的任务下一轮会用现在重建基线
+            die(f"{RELAY_LABEL} 还在 launchd 里，没卸干净，基线没动：launchctl bootout {dom}/{RELAY_LABEL}")
+        import fcntl
+        os.makedirs(LOCK_DIR, exist_ok=True)
+        with open(os.path.join(LOCK_DIR, "relay.lock"), "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)  # 等正在跑的一轮写完，免得清掉的基线又被写回
+            for x in (plist, RELAY_STATE, RELAY_STUCK):  # 基线一起结束：重装后只补送重装之后答的卡
+                try:
+                    os.remove(x)
+                except FileNotFoundError:
+                    pass
+        print(f"已卸载 {RELAY_LABEL}")
+        return 0
+    os.makedirs(os.path.dirname(plist), exist_ok=True)
+    os.makedirs(LOCK_DIR, exist_ok=True)
+    if os.path.exists(RELAY_STATE) and not relay_state_ok(read_json(RELAY_STATE, None)):  # 先校验，再动正在跑的任务
+        die(f"状态文件读不出，没动它，也没停正在跑的巡检：{RELAY_STATE}（确认不要了就删掉再装，会从现在重新起算）")
+    subprocess.run(["launchctl", "bootout", f"{dom}/{RELAY_LABEL}"], capture_output=True)
+    if not os.path.exists(RELAY_STATE):  # 装好这一刻起答的卡才补送
+        write_json(RELAY_STATE, {"since": time.time(), "rung": {}})
+    with open(plist, "w") as f:
+        f.write(relay_plist())
+    r = subprocess.run(["launchctl", "bootstrap", dom, plist], capture_output=True, text=True)
+    if r.returncode:
+        die(f"加载失败：{r.stderr.strip() or r.returncode}")
+    print(f"已加载 {RELAY_LABEL}（每 60 秒巡检一次）：{plist}")
+    return 0
+
+
+def cmd_relay(a):
+    if a.install or a.uninstall or a.status:
+        return relay_service(a)
+    import fcntl
+    os.makedirs(LOCK_DIR, exist_ok=True)
+    with open(os.path.join(LOCK_DIR, "relay.lock"), "w") as lk:
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0  # 上一轮还没跑完
+        return relay_once(a)
+
+
+def relay_once(a):
+    t0 = time.monotonic()  # 本轮 40 秒预算从这里算起：每分钟一轮，不能叠起来
+    c = conf()
+    state = read_json(RELAY_STATE, None)
+    if os.path.exists(RELAY_STATE) and not relay_state_ok(state):
+        # 文件在却读不出：别拿现在当基线，那样之前没送到的答案就永远不补了
+        if a.dry_run:
+            die(f"状态文件读不出：{RELAY_STATE}")
+        relay_log(f"状态文件读不出，这轮跳过：{RELAY_STATE}（删掉它会从现在重新起算）")
+        return 0
+    state = state if relay_state_ok(state) else {}
+    if not state and not a.dry_run:  # 基线先落盘：服务端暂时连不上时，之后答的卡也不会被当成旧卡
+        state = {"since": time.time(), "rung": {}}
+        write_json(RELAY_STATE, state)
+    try:
+        j = http(c, "GET", "/api/undelivered", timeout=20)
+    except (ApiError, OSError, ValueError) as e:
+        if a.dry_run:
+            die(f"取不到待送的卡：{e}")
+        relay_log(f"取不到待送的卡：{e}")
+        return 0
+    now = time.time()
+    if not a.dry_run:  # 点了「在对话里说」而没有 listen / wait 在等的：由巡检切到那个会话
+        url = jump_to_chat(j.get("cards") or [])
+        if url:
+            relay_log(f"点了在对话里说，已切到会话 {url[len(APP_LINK):][:14]}")
+    rings, stuck, nxt = relay_plan(now, j.get("cards") or [], j.get("listening") or {}, live_sessions(), state)
+    if a.dry_run:
+        print(f"待送 {len(j.get('cards') or [])} 张；这轮敲门 {len(rings)} 个会话，送不进去 {len(stuck)} 张")
+        for sess, ent, cs in rings:
+            print(f"  敲 {ent.get('name') or sess}（pid {ent.get('pid')}）：" + "、".join(f"{x['seq']:02d}" for x in cs))
+        for x in stuck:
+            print(f"  送不进去 {x['seq']:02d} {x['title'][:30]}：{x['why']}")
+        return 0
+    for sess, ent, cs in rings:
+        if time.monotonic() - t0 > 40:  # 没敲到的下一轮再敲
+            relay_log(f"本轮超时，{ent.get('name') or sess[:8]} 留到下一轮")
+            continue
+        cur = read_json(ent.get("_file") or "", None)
+        if (not isinstance(cur, dict) or cur.get("sessionId") != sess or cur.get("status") != "idle"
+                or cur.get("pid") != ent.get("pid") or cur.get("messagingSocketPath") != ent.get("messagingSocketPath")):
+            continue  # 这一会儿它忙起来了或退了：下一轮再看
+        try:
+            ring(ent["messagingSocketPath"], relay_text(cs))
+            res = "已敲门"
+        except OSError as e:
+            res = f"敲门失败（{e}）"
+        t = time.time()
+        for x in cs:  # 失败也记一次：一直敲不开的会话，三次后交给催办提醒
+            nxt["rung"].setdefault(ring_key(x), []).append(t)
+        write_json(RELAY_STATE, nxt)  # 每敲一次就落盘：本轮中途被杀，下一轮也不会绕过冷却和次数
+        relay_log(f"{res}：{ent.get('name') or ''} [{sess[:8]}] pid {ent.get('pid')}，编号 " + "、".join(f"{x['seq']:02d}" for x in cs))
+    try:
+        old = {x["id"] for x in read_json(RELAY_STUCK, [])}
+    except (TypeError, KeyError):
+        old = set()
+    for x in stuck:
+        if x["id"] not in old:
+            relay_log(f"送不进去：{x['seq']:02d} {x['title'][:30]}（{x['why']}），交给催办提醒")
+    write_json(RELAY_STUCK, stuck)
+    write_json(RELAY_STATE, nxt)
+    try:
+        if c.get("ssh") not in (None, "", "local") and backup_due(now):  # 另起一个进程去拉，不占这一轮的时间
+            with open(os.path.expanduser("~/Library/Logs/decide-backup.log"), "a") as f:
+                subprocess.Popen([sys.executable, os.path.realpath(__file__), "backup"], stdout=f, stderr=f, stdin=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:  # 备份的事出错不碍着送答案
+        relay_log(f"拉备份没起来：{e}")
+    return 0
 
 
 SYN = {"过": "ok", "通过": "ok", "可以": "ok", "ok": "ok", "OK": "ok", "行": "ok",
@@ -1603,7 +2260,7 @@ def cmd_show(a):
 
 
 def cmd_replan(a):
-    """已经上板的卡：把字多的 SVG 方案图拆成网页文字 + 每节千问配图（不动答案、不打断等它的会话）。"""
+    """已经上板的卡：把字多的 SVG 方案图拆成网页文字 + 每节配图（不动答案、不打断等它的会话）。"""
     c = conf()
     for ref in a.refs:
         ref = ref.lstrip("#")
@@ -1755,8 +2412,10 @@ def cmd_open(a):
         path = "/p/" + a.projects[0]
     elif a.projects:
         path = "/grid?p=" + ",".join(a.projects[:4])
-    webbrowser.open(f"{c['base']}{path}#k={c['key']}")
-    print(f"已在浏览器打开 {c['base']}{path}")
+    web = c.get("public") or c["base"]
+    t = http(c, "POST", "/api/ticket", {}, timeout=15)["t"]
+    webbrowser.open(f"{web}{path}{'&' if '?' in path else '?'}auth=1#t={t}")  # 带 auth：绕过离线外壳，登录过期时也轮得到登录页兑票
+    print(f"已在浏览器打开 {web}{path}")
     return 0
 
 
@@ -1794,6 +2453,8 @@ def cmd_doctor(a):
     print(f"缩略图：{ {'sips': 'sips（macOS）', 'pil': 'Pillow'}.get(img_tool(), '没有 sips / Pillow，原图直传') }")
     n = len(gen_cmds(c))
     print(f"「@画面」出图：{n} 条命令" if n else "「@画面」出图：未配置（DECIDE_GEN_CMD）")
+    b = [os.path.basename(p)[7:15] for p in my_backups()]
+    print(f"备份：本机最近一份是 {b[-1][:4]}-{b[-1][4:6]}-{b[-1][6:]} 的，共留 {len(b)} 份" if b else "备份：没设 DECIDE_BACKUP_PULL，本机不留")
     return 0 if ok else 2
 
 
@@ -1902,7 +2563,15 @@ def main():
     p.add_argument("--print", action="store_true")
     sub.add_parser("doctor")
     p = sub.add_parser("hook")
-    p.add_argument("event", choices=["prompt", "stop"])
+    p.add_argument("event", choices=["prompt", "stop", "wrapup"])
+    sub.add_parser("inbox")
+    sub.add_parser("backup")
+    p = sub.add_parser("relay")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--dry-run", action="store_true")
+    g.add_argument("--install", action="store_true")
+    g.add_argument("--uninstall", action="store_true")
+    g.add_argument("--status", action="store_true")
     a = ap.parse_args()
     if a.cmd in ("ask", "pick"):
         if a.cmd == "ask" and a.choice:
@@ -1912,7 +2581,8 @@ def main():
     if a.cmd == "q":
         return cmd_q(a)
     return {"wait": cmd_wait, "listen": cmd_listen, "resolve": cmd_resolve, "chat": cmd_chat, "heard": cmd_heard, "ls": cmd_ls, "show": cmd_show, "replan": cmd_replan, "link": cmd_link, "cancel": cmd_cancel, "project": cmd_project,
-            "open": cmd_open, "key": cmd_key, "doctor": cmd_doctor, "hook": cmd_hook}[a.cmd](a)
+            "open": cmd_open, "key": cmd_key, "doctor": cmd_doctor, "hook": cmd_hook,
+            "inbox": cmd_inbox, "relay": cmd_relay, "backup": cmd_backup}[a.cmd](a)
 
 
 if __name__ == "__main__":

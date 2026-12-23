@@ -276,7 +276,7 @@ class ServerTest(unittest.TestCase):
         plan_svg(dense, 3, "a longer sentence that explains what changes in this step and why")
         plan_svg(flow, 3, "a longer sentence that explains what changes in this step and why", arrows=True)
         for path, secs in ((simple, 2), (dense, 3), (flow, 0)):
-            r = self.cli("q", "Plan ok?", "Yes", "No", "-p", "smoke", "--svg", path)
+            r = self.cli("q", f"Plan {os.path.basename(path)} ok?", "Yes", "No", "-p", "smoke", "--svg", path)
             self.assertEqual(r.returncode, 0, r.stderr)
             card = json.loads(self.req(f"/api/cards/{r.stdout.split()[0]}")[2])
             self.assertEqual(len((card.get("plan") or {}).get("secs", [])), secs, path)
@@ -321,7 +321,8 @@ class ServerTest(unittest.TestCase):
     def test_password_login_sets_cookie(self):
         code, headers, _ = self.req("/login", "POST", {"p": "hunter2"}, key=None)
         self.assertEqual(code, 200)
-        self.assertIn("decide_k=", headers.get("Set-Cookie", ""))
+        self.assertIn("decide_s=", headers.get("Set-Cookie", ""))
+        self.assertNotIn(KEY, headers.get("Set-Cookie", ""))  # each device gets its own token; the key never goes into a cookie
         self.assertNotIn("Secure", headers.get("Set-Cookie", ""))  # 本机 http 不加 Secure
 
 
