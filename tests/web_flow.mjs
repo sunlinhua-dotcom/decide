@@ -145,6 +145,16 @@ await until(() => p.evaluate(() => navigator.serviceWorker?.controller ? 1 : nav
   await p.keyboard.press('Enter'); const c = await until(async () => { const c = await card(x); return c.status === 'answered' && c; });
   ok('勾了哪几张就交哪几张', c?.answer.choice.join() === 'p1,p3', JSON.stringify(c?.answer));
 }
+{ // 分镜稿排成表：台词列要看得到台词原文，不能画成输入框（app.js 和 say.js 曾经都有一个 sayEl，后载入的盖掉前面的）
+  const doc = { title: '雨伞', lines: [['s', '01  0:00–0:04'], ['p', '公交站，雨很大'], ['say', '台词：「你那边湿了。」'], ['s', '02  0:04–0:09'], ['p', '他把伞歪过去'], ['say', '字幕：一把伞，两个人'], ['n', '注：只拍背影']] };
+  const x = await push({ title: '剧本挑一稿', project: 'w5', options: [{ id: 'a', label: '雨伞', doc }, { id: 'no', label: '都不要', style: 'bad' }] });
+  await p.goto(WEB + '/p/w5'); await seen(p, x); await p.waitForSelector('.stab');
+  const says = await p.locator('.stab td.c-say').allInnerTexts();
+  ok('分镜表的台词列是台词原文', says.length === 2 && says[0].includes('「你那边湿了。」') && says[1].includes('一把伞，两个人'), JSON.stringify(says));
+  ok('分镜表里没有输入框', await p.locator('.stab textarea, .stab .say').count() === 0);
+  ok('底部的输入框还在，只有一个', await p.locator('.say .say-t').count() === 1);
+  await api(`/api/cards/${x}/cancel`, {});
+}
 { // 授权卡刚换上来 0.8 秒点不动
   const x = await push({ title: '普通的', project: 'w3', priority: 9 }), y = await push({ title: 'Bash · rm', kind: 'perm', project: 'w3', options: [{ id: 'allow', label: '允许' }, { id: 'deny', label: '拒绝', style: 'bad' }] });
   await p.goto(WEB + '/p/w3'); await seen(p, y); await until(async () => (await title(p)) === '普通的'); await p.waitForTimeout(400);
