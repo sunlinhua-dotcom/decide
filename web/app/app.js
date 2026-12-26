@@ -404,7 +404,7 @@ function docCur(c) {
    两个以上「01  0:00–0:04」这种镜头头，就每镜一行：镜 · 时间 ｜ 画面 ｜ 台词 / 字幕 ｜ 备注；手机上每镜一块卡 */
 const SHOT_RE = /^(?:镜\s*|第\s*|[Ss])?(\d{1,2})镜?\s+(\d{1,2}[:：]\d{2}\s*[–—~～-]\s*\d{1,2}[:：]\d{2}|-)\s*(.*)$/;
 const SAY_RE = /^(开场字幕|落版字幕|字幕|台词|对白|旁白|口播|画外音|VO)\s*[：:]\s*/;
-function sayEl(t) {
+function sayLine(t) {
   const m = t.match(SAY_RE), k = m && !/^(台词|对白)$/.test(m[1]) ? m[1] : null;
   const body = (m ? t.slice(m[0].length) : t).replace(/」(?=[^\s，。、；：！？）」』…—])/g, '」\n');
   return h('p', null, k ? h('span', { class: 'sk' }, k) : null, hl(body));
@@ -432,7 +432,7 @@ function docBody(lines) {
       : h('tr', null,
         h('td', { class: 'c-no' }, h('b', null, x.no), h('span', null, x.tm)),
         cell('c-p', '画面', x.p.map(t => h('p', null, hl(t)))),
-        cell('c-say', '台词 / 字幕', x.say.map(sayEl)),
+        cell('c-say', '台词 / 字幕', x.say.map(sayLine)),
         cell('c-n', '备注', x.n.map(t => h('p', null, hl(t.replace(/^(注|备注|说明)\s*[：:]\s*/, '')))))))))];
 }
 function readerEl(c, ctx) {
